@@ -158,10 +158,15 @@ enum SubCommand {
         json: bool,
     },
     #[command(about = "Read achievements for one Xbox title without signing in or unlocking anything")]
+    #[command(after_help = "Nexus capabilities: achievements-locale-v1")]
     Achievements {
         title_id: u32,
         #[arg(long)]
         json: bool,
+        /// Preferred Xbox locale, for example pl-PL.
+        #[arg(long, default_value = "en-US",
+              value_parser = commands::achievements::parse_locale)]
+        locale: String,
     },
     #[command(about = "Read account product entitlements without starting sign-in")]
     #[command(after_help = "Nexus capabilities: library-read-only-v1")]
@@ -189,7 +194,12 @@ enum SubCommand {
         #[arg(long)]
         installed_version: String,
     },
+    #[command(after_help = "Nexus capabilities: login-locale-v1")]
     Login {
+        #[arg(long, default_value = "en-US",
+              value_parser = commands::login::parse_locale,
+              help = "Preferred Microsoft sign-in language")]
+        locale: String,
         #[arg(long, default_value_t = false, help = "Sign in the Xbox player account instead of the license account")]
         player: bool,
         #[arg(long, default_value_t = false, help = "Renew the existing role with the same Microsoft identity, preserving it on cancellation")]
@@ -761,8 +771,8 @@ async fn run_main() -> ExitCode {
         SubCommand::NativeSocial { action } => commands::native_social::run(&tokens,action).await,
         SubCommand::Social { .. } => commands::social::run(&tokens).await,
         SubCommand::GameActivity { title_id, json } => commands::game_activity::run(&tokens, title_id, json).await,
-        SubCommand::Achievements { title_id, json } => commands::achievements::run(&tokens, title_id, json).await,
-        SubCommand::Login { player, reauth } => commands::login::run(&client, &tokens, player, reauth).await,
+        SubCommand::Achievements { title_id, json, locale } => commands::achievements::run(&tokens, title_id, json, &locale).await,
+        SubCommand::Login { player, reauth, locale } => commands::login::run(&client, &tokens, player, reauth, locale).await,
         SubCommand::Logout { device, accounts, player } => commands::logout::run(&tokens, device, accounts, player).await,
         SubCommand::Extract {
             path,

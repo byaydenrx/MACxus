@@ -24,13 +24,22 @@ where
         result = operation => result,
     }
 }
+// The HTTP reader can report EOF both at a periodic boundary and on return.
+// Only settle may commit the final offset, after successful completion and flush.
+pub(super) fn intermediate_checkpoint(length: u64, position: u64) -> bool {
+    position != length
+}
+
 pub(super) async fn settle<W: AsyncWrite + Unpin>(
     out: &mut W,
     result: Result<(), Error>,
     completed: impl FnOnce() -> std::io::Result<()>,
 ) -> Result<(), Error> {
-    out.flush().await?;
+    // Always drain buffered writes, but a secondary flush failure must not
+    // overwrite the original transfer failure. Neither may commit a checkpoint.
+    let flushed = out.flush().await;
     result?;
+    flushed?;
     completed()?;
     Ok(())
 }
@@ -40,17 +49,35 @@ pub(super) fn report(error: &(dyn std::error::Error + 'static)) {
 pub(super) fn report_metadata(error: &(dyn std::error::Error + 'static)) {
     report_as(error, "metadata-invalid");
 }
-fn report_as(mut error: &(dyn std::error::Error + 'static), stage: &'static str) {
-    let mut found = None;
+fn classify(mut error: &(dyn std::error::Error + 'static), stage: &'static str) -> (TransferError, Option<&'static str>) {
+    use std::io::ErrorKind;
+    let mut io_detail = None;
     for _ in 0..8 {
-        if let Some(value) = error.downcast_ref::<TransferError>() { found = Some(*value); break; }
+        if let Some(value) = error.downcast_ref::<TransferError>() { return (*value, None); }
+        if stage == "transfer-io" && io_detail.is_none() {
+            io_detail = match error.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+                Some(ErrorKind::StorageFull) => Some("transfer-storage-full"),
+                Some(ErrorKind::QuotaExceeded) => Some("transfer-quota"),
+                Some(ErrorKind::ReadOnlyFilesystem) => Some("transfer-read-only"),
+                Some(ErrorKind::PermissionDenied) => Some("transfer-denied"),
+                _ => None,
+            };
+        }
         if let Some(inner) = error.downcast_ref::<std::io::Error>().and_then(|error| error.get_ref()) { error = inner; }
         else if let Some(inner) = error.source() { error = inner; }
         else { break; }
     }
-    let error = found.unwrap_or(TransferError::new(stage, 0));
+    (TransferError::new(stage, 0), io_detail)
+}
+fn report_as(error: &(dyn std::error::Error + 'static), stage: &'static str) {
+    let (error, detail) = classify(error, stage);
+    // Keep the original marker for older launchers. Newer readers can refine
+    // the same failure without ever receiving an OS path or provider message.
     eprintln!("{}", error.diagnostic());
-    eprintln!("{error} Retry this installation to obtain a fresh package link and resume safely.");
+    if let Some(detail) = detail {
+        eprintln!("{}", TransferError::new(detail, 0).diagnostic());
+    }
+    eprintln!("{error}");
 }
 #[cfg(test)]
 pub(super) fn finalize(cache: &Path, final_path: &Path, failed: bool) -> std::io::Result<bool> {
@@ -65,10 +92,60 @@ pub(super) fn finalize(cache: &Path, final_path: &Path, failed: bool) -> std::io
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streaming_failure_classification_keeps_only_fixed_context() {
+        use std::io::{Error, ErrorKind};
+        for (kind, tag) in [(ErrorKind::StorageFull, "transfer-storage-full"),
+            (ErrorKind::QuotaExceeded, "transfer-quota"), (ErrorKind::ReadOnlyFilesystem, "transfer-read-only"),
+            (ErrorKind::PermissionDenied, "transfer-denied")] {
+            let e = Error::new(kind, "PRIVATE_CANARY");
+            assert_eq!(classify(&e, "transfer-io"), (TransferError::new("transfer-io", 0), Some(tag)));
+            assert_eq!(classify(&e, "metadata-invalid"), (TransferError::new("metadata-invalid", 0), None));
+        }
+        let wrapped = Error::other(TransferError::new("transfer-http", 200));
+        assert_eq!(classify(&wrapped, "transfer-io"), (TransferError::new("transfer-http", 200), None));
+    }
+    #[tokio::test]
+    async fn streaming_failure_keeps_first_error_when_flush_also_fails() {
+        use std::{io, pin::Pin, task::{Context, Poll}};
+        struct Sink(bool);
+        impl AsyncWrite for Sink {
+            fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> { unreachable!() }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { unreachable!() }
+            fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.0 = true;
+                Poll::Ready(Err(io::ErrorKind::StorageFull.into()))
+            }
+        }
+        let mut out = Sink(false);
+        let first = TransferError::new("transfer-request", 0);
+        let err = settle(&mut out, Err(Box::new(first)), || unreachable!()).await.unwrap_err();
+        assert!(out.0);
+        assert_eq!(classify(err.as_ref(), "transfer-io"), (first, None));
+        let err = settle(&mut out, Ok(()), || unreachable!()).await.unwrap_err();
+        assert_eq!(classify(err.as_ref(), "transfer-io").1, Some("transfer-storage-full"));
+    }
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+    #[tokio::test]
+    async fn streaming_http_commits_eof_once_and_only_after_success() {
+        for success in [true, false] {
+            let mut offsets = Vec::new();
+            let end = 64 * 1024 * 1024;
+            {
+                for position in [4096, end / 2, end, end] {
+                    if intermediate_checkpoint(end, position) { offsets.push(position); }
+                }
+            }
+            let result = if success { Ok(()) } else { Err(cancelled()) };
+            let settled = settle(&mut tokio::io::sink(), result, || { offsets.push(end); Ok(()) }).await;
+            assert_eq!(settled.is_ok(), success);
+            assert_eq!(offsets, if success { vec![4096, end / 2, end] } else { vec![4096, end / 2] });
+        }
+    }
+
     #[tokio::test]
     async fn streaming_failure_cancels_and_settles_parallel_workers_without_completing_failed_jobs()
     {

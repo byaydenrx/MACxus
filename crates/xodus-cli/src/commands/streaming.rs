@@ -4,7 +4,6 @@ use std::process::ExitCode;
 use std::vec;
 
 use fs2::available_space;
-use futures_util::{StreamExt, stream};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use msixvc::streaming;
 use msixvc::xvd::{SegmentFile, XvdFile};
@@ -19,6 +18,8 @@ use crate::package::get_packages;
 
 #[path = "streaming_progress.rs"]
 mod progress;
+#[path = "streaming_schedule.rs"]
+mod schedule;
 #[path = "streaming_resume.rs"]
 mod resume;
 #[path = "streaming_failure.rs"]
@@ -575,6 +576,11 @@ where
         None => installed_journal.clone(),
     };
     let total_size: u64 = pending.iter().map(|(_,file)|file.length).sum();
+    let recorded = {
+        let history = journal.lock().unwrap();
+        pending.iter().filter(|(name, _)| history.recorded(name))
+            .map(|(name, _)| name.as_str()).collect::<std::collections::HashSet<_>>()
+    };
     let saved: u64 = pending.iter().map(|(name,file)| journal.lock().unwrap().offset(name,file.length)).sum();
     let required_free_space = match &stage {
         Some(_) => match update::required_space(out,pending.iter().copied(),&journal.lock().unwrap()) {
@@ -624,7 +630,12 @@ where
 
     let remote_xvd_ref = &remote_xvd;
     let (failed, failure_signal) = tokio::sync::watch::channel(false);
-    stream::iter(
+    let (completed, receiver) = tokio::sync::mpsc::channel(resume::BATCH_SIZE);
+    let signals = schedule::Signals::default();
+    let fixed = if stage.is_some() { Some(1) } else if url.starts_with("file://") { Some(parallel.unwrap_or(4)) } else { parallel };
+    // Up to 64 MiB of additional write buffering across admitted HTTP streams.
+    let buffer_limit = (64usize << 20) / fixed.unwrap_or(32).max(1);
+    let producer = schedule::run(
         pending
             .into_iter()
             .map(|(n, v)| Job {
@@ -636,13 +647,16 @@ where
                     keep_encrypted: v.keep_encrypted,
                 },
             })
-            .enumerate(),
-    )
-    .for_each_concurrent(if stage.is_some() { 1 } else { parallel.unwrap_or(4).max(1) }, |(id, job)| {
+            .enumerate()
+            .map(move |(id, job)| (id, job, completed.clone())),
+        fixed, &signals, |(id, job, completed)| {
+        let signals = &signals;
         let tx = tx.clone();
         let client = client.clone();
         let mut pause = pause.clone();
         let journal = journal.clone();
+        let batch = stage.is_none() && !url.starts_with("file://");
+        let previously_recorded = recorded.contains(job.name.as_str());
         let installed_journal = installed_journal.clone();
         let stage = stage.as_deref();
         let old = lfiles.get(&job.name);
@@ -658,7 +672,7 @@ where
             if failure::run_or_cancel(failure_signal.clone(), prepared).await.is_err() { return; }
             let opened = async {
                 let target_file = match stage { Some(stage)=>update::output(stage,&job.name)?, None=>resume::target(out,&job.name)? };
-                if let Some(folder) = target_file.parent() { std::fs::create_dir_all(folder)?; }
+                if let Some(folder) = target_file.parent() { tokio::fs::create_dir_all(folder).await?; }
                 Ok::<_,failure::Error>(OpenOptions::new().create(true).write(true).truncate(false).open(&target_file).await?)
             }.await;
             let mut fout = match opened {
@@ -666,17 +680,24 @@ where
                 Err(error) => { if !failed.send_replace(true) { failure::report(error.as_ref()); } return; }
             };
             let operation = async {
-            let mut offset = journal
-                .lock()
-                .unwrap()
-                .offset(&job.name, job.content.length);
+            // Fresh files never contend with journal fsync. Validate any resumed
+            // tail again at admission, off the network thread.
+            let mut offset = if previously_recorded {
+                let history = journal.clone();
+                let name = job.name.clone();
+                let length = job.content.length;
+                tokio::task::spawn_blocking(move || history.lock().unwrap().offset(&name, length)).await?
+            } else { 0 };
             if url.starts_with("file://") && offset != job.content.length {
                 offset = 0;
             }
             offset = resume::prepare_output(&mut fout, offset, &job.content).await?;
             let mut lp = offset;
+            let mut observed = offset;
 
-            let progress = |pos, _| {
+            let progress = |pos: u64, _| {
+                signals.advance(pos.saturating_sub(observed));
+                observed = pos;
                 if tx
                     .try_send(ProgressEvent::Advanced {
                         id,
@@ -708,10 +729,13 @@ where
             if offset == job.content.length {
                 return Ok::<(),failure::Error>(());
             }
-            journal
-                .lock()
-                .unwrap()
-                .checkpoint(&job.name, offset)?;
+            if stage.is_none() && !url.starts_with("file://") {
+                if previously_recorded {
+                    resume::fence(&completed, &job.name, &fout, offset).await?;
+                }
+            } else {
+                journal.lock().unwrap().checkpoint(&job.name, offset)?;
+            }
 
             if stage.is_some() && !url.starts_with("file://") {
                 update::transfer(remote_xvd_ref,&client,url,&resume::target(out,&job.name)?,old,
@@ -723,24 +747,31 @@ where
                     .extract_file(&mut i, &mut fout, &job.content, *full_key, progress)
                     .await?;
             } else {
-                remote_xvd_ref
-                    .download_file_http(
-                        &client,
-                        url,
-                        &mut fout,
-                        &job.content,
-                        *full_key,
-                        progress,
-                        Some(pause),
-                        offset,
-                        |position| journal.lock().unwrap().checkpoint(&job.name, position),
-                    )
-                    .await?;
+                let capacity = buffer_limit.min(2 << 20).min(job.content.length.saturating_sub(offset) as usize);
+                let mut buffered = tokio::io::BufWriter::with_capacity(capacity, &mut fout);
+                remote_xvd_ref.download_file_http_async(
+                    &client, url, &mut buffered, &job.content, *full_key, progress,
+                    Some(pause), offset, async |out, position| {
+                        // The reader flushes before each callback. Only settle
+                        // may publish EOF, including an exact 32 MiB boundary.
+                        if !failure::intermediate_checkpoint(job.content.length, position) { return Ok(()); }
+                        resume::fence(&completed, &job.name, out.get_ref(), position).await
+                    },
+                ).await?;
             }
             Ok(())
             };
             let result = failure::run_or_cancel(failure_signal, operation).await;
-            let result = failure::settle(&mut fout, result, || journal.lock().unwrap().checkpoint(&job.name,job.content.length)).await;
+            let result = failure::settle(&mut fout, result, || {
+                if batch { Ok(()) } else { journal.lock().unwrap().checkpoint(&job.name,job.content.length) }
+            }).await;
+            if batch && result.is_ok() {
+                if completed.capacity() == 0 { signals.disk_busy(); }
+                if completed.send((job.name.clone(), fout, job.content.length, None)).await.is_err() {
+                    // The consumer reports the underlying storage failure.
+                    return;
+                }
+            }
             let result = result.and_then(|()| {
                 if let Some(stage) = stage {
                     update::commit(stage,out,&job.name)?;
@@ -753,9 +784,13 @@ where
                 Err(error) => { if !failed.send_replace(true) { failure::report(error.as_ref()); } }
             }
         }
-    })
-    .await;
-
+    });
+    let consumer = async {
+        if let Err(error) = resume::drain_completed(receiver, journal.clone()).await {
+            if !failed.send_replace(true) { failure::report(&error); }
+        }
+    };
+    tokio::join!(producer, consumer);
     if *failed.borrow() { return ExitCode::FAILURE; }
     tx.send(ProgressEvent::UpdateStatus {
         name: "Finalizing".to_owned(),

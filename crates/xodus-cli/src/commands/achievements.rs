@@ -2,7 +2,7 @@
 use std::{collections::HashSet, process::ExitCode, time::Duration};
 use serde_json::{Value, json};
 use xodus::tokens::TokenManager;
-use super::profile::{bounded, xbox_session};
+use super::{game_activity::player_session, profile::bounded};
 
 fn short(value: &Value, limit: usize) -> Option<String> {
     let s = value.as_str()?;
@@ -86,22 +86,79 @@ fn page(value: &Value, title: u32) -> Result<(Vec<Value>,Option<String>,bool), &
     Ok((items,token,partial))
 }
 
-async fn lookup(tokens: &TokenManager, title: u32) -> Result<Value, &'static str> {
+
+/// Accept a bounded language tag with optional script and region.
+/// This is a deliberately restricted subset of BCP 47.
+pub(crate) fn parse_locale(value: &str) -> Result<String, String> {
+    let invalid = || "Expected a language tag such as pl-PL".to_owned();
+
+    if value.is_empty() || value.len() > 35 || !value.is_ascii() {
+        return Err(invalid());
+    }
+
+    let mut parts = value.split('-').peekable();
+    let language = parts.next().ok_or_else(invalid)?;
+
+    if !(2..=3).contains(&language.len())
+        || !language.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return Err(invalid());
+    }
+
+    let mut normalized = language.to_ascii_lowercase();
+
+    if parts.peek().is_some_and(|p|
+        p.len() == 4 && p.bytes().all(|b| b.is_ascii_alphabetic()))
+    {
+        let script = parts.next().ok_or_else(invalid)?;
+        normalized.push('-');
+        normalized.push_str(&script[..1].to_ascii_uppercase());
+        normalized.push_str(&script[1..].to_ascii_lowercase());
+    }
+
+    if let Some(region) = parts.next() {
+        let valid = (region.len() == 2
+            && region.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (region.len() == 3
+            && region.bytes().all(|b| b.is_ascii_digit()));
+
+        if !valid {
+            return Err(invalid());
+        }
+
+        normalized.push('-');
+        normalized.push_str(&region.to_ascii_uppercase());
+    }
+
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+
+    Ok(normalized)
+}
+
+fn achievements_request(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    authorization: &str,
+    locale: &str,
+) -> reqwest::RequestBuilder {
+    client.get(url)
+        .header("Authorization", authorization)
+        .header("x-xbl-contract-version", "2")
+        .header("Accept-Language", locale)
+}
+
+async fn lookup(tokens: &TokenManager, title: u32, locale: &str) -> Result<Value, &'static str> {
     let snapshot=tokens.user_token_snapshot().map_err(|_|"account-changed")?;
-    let (client,authorization,account) = xbox_session(tokens).await?;
-    let response = client.get("https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag")
-        .header("Authorization",&authorization).header("x-xbl-contract-version","2")
-        .send().await.map_err(|_| "profile-request")?;
-    let profile: Value = serde_json::from_slice(&bounded(response,128*1024).await?).map_err(|_| "profile-json")?;
-    let users = profile["profileUsers"].as_array().filter(|v| v.len() == 1).ok_or("profile-count")?;
-    let xuid = users[0]["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<u64>().is_ok_and(|n| n>0)).ok_or("profile-id")?;
+    let (client,authorization,account,xuid) = player_session(tokens).await?;
     let mut items = Vec::new(); let mut token: Option<String> = None; let mut seen = HashSet::new(); let mut ids = HashSet::new(); let mut partial = false;
     for index in 0..10 {
         let mut url = reqwest::Url::parse(&format!("https://achievements.xboxlive.com/users/xuid({xuid})/achievements")).map_err(|_| "request-url")?;
         url.query_pairs_mut().append_pair("titleId",&title.to_string()).append_pair("types","Persistent").append_pair("maxItems","100");
         if let Some(ref next) = token { url.query_pairs_mut().append_pair("continuationToken",next); }
-        let response = client.get(url).header("Authorization",&authorization).header("x-xbl-contract-version","2")
-            .header("Accept-Language","en-US").send().await.map_err(|_| "achievements-request")?;
+        let response = achievements_request(&client, url, &authorization, locale)
+            .send().await.map_err(|_| "achievements-request")?;
         let body: Value = serde_json::from_slice(&bounded(response,2*1024*1024).await?).map_err(|_| "achievements-json")?;
         let (rows,next,omitted) = page(&body,title)?; partial |= omitted;
         for row in rows {
@@ -118,9 +175,13 @@ async fn lookup(tokens: &TokenManager, title: u32) -> Result<Value, &'static str
     Ok(json!({"schema":1,"account":account,"titleId":title.to_string(),"items":items,"partial":partial}))
 }
 
-pub async fn run(tokens: &TokenManager, title_id: u32, json_output: bool) -> ExitCode {
+pub async fn run(tokens: &TokenManager, title_id: u32, json_output: bool, locale: &str) -> ExitCode {
     if title_id == 0 { eprintln!("Xbox achievements unavailable: invalid-title"); return ExitCode::FAILURE; }
-    match tokio::time::timeout(Duration::from_secs(30),lookup(tokens,title_id)).await {
+    let Ok(locale) = parse_locale(locale) else {
+        eprintln!("Xbox achievements unavailable: invalid-locale");
+        return ExitCode::FAILURE;
+    };
+    match tokio::time::timeout(Duration::from_secs(30),lookup(tokens,title_id,&locale)).await {
         Ok(Ok(value)) => {
             if json_output { println!("{value}"); } else { println!("{} achievements",value["items"].as_array().map_or(0,Vec::len)); }
             ExitCode::SUCCESS
@@ -132,6 +193,76 @@ pub async fn run(tokens: &TokenManager, title_id: u32, json_output: bool) -> Exi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn achievement_request_preserves_locale_and_contract() {
+        let client = reqwest::Client::new();
+
+        for locale in ["en-US", "pl-PL", "de-DE", "zh-Hant"] {
+            let url = reqwest::Url::parse(
+                "https://achievements.xboxlive.com/users/xuid(123)/achievements?titleId=42"
+            ).unwrap();
+
+            let request = achievements_request(
+                &client,
+                url,
+                "synthetic-test-authorization",
+                locale,
+            ).build().unwrap();
+
+            assert_eq!(request.method(), reqwest::Method::GET);
+            assert_eq!(request.headers()["accept-language"], locale);
+            assert_eq!(request.headers()["x-xbl-contract-version"], "2");
+            assert_eq!(
+                request.headers()["authorization"],
+                "synthetic-test-authorization"
+            );
+            assert_eq!(
+                request.url().host_str(),
+                Some("achievements.xboxlive.com")
+            );
+            assert_eq!(
+                request.url().query(),
+                Some("titleId=42")
+            );
+        }
+    }
+
+
+    #[test]
+    fn achievement_locale_normalizes_supported_tag_shapes() {
+        for (input, expected) in [
+            ("pl-PL", "pl-PL"),
+            ("PL-pl", "pl-PL"),
+            ("en-US", "en-US"),
+            ("de-DE", "de-DE"),
+            ("cs-CZ", "cs-CZ"),
+            ("pt-BR", "pt-BR"),
+            ("zh-hant", "zh-Hant"),
+            ("zh-hans-cn", "zh-Hans-CN"),
+            ("es-419", "es-419"),
+            ("ja", "ja"),
+        ] {
+            assert_eq!(parse_locale(input).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn achievement_locale_rejects_unsafe_or_malformed_values() {
+        for input in [
+            "", "p", "pl_PL", "pl--PL", "pl-",
+            "-PL", "pl PL", "pl-PL,en-US",
+            "pl-PL;q=0.9", "pl-PL\\r\\nInjected: yes",
+            "pl-PL\r", "pl-PL\n", "pl-PL\r\nInjected: yes", "pl-PL\0",
+            "pl-PL\\n", "pl-PL\\0", "pl-Poland",
+            "zh-Hant-TW-extra", "polski", "żółć",
+        ] {
+            assert!(parse_locale(input).is_err(), "{input:?}");
+        }
+        assert!(parse_locale(&"a".repeat(36)).is_err());
+    }
+
+
     fn row() -> Value { json!({"id":"1","serviceConfigId":"11111111-1111-4111-8111-111111111111","titleAssociations":[{"id":42}],"achievementType":"Persistent","name":"First step","description":"Unlocked","lockedDescription":"Do something","progressState":"Achieved","isSecret":false,"isRevoked":false,"rewards":[{"type":"Gamerscore","value":"10"}],"progression":{"timeUnlocked":"2026-01-01T12:00:00Z"},"mediaAssets":[{"type":"Icon","url":"https://images-eds-ssl.xboxlive.com/image"}]}) }
     #[test] fn reads_unlocked_and_missing_does_not_mean_zero() {
         let v=achievement(&row(),42).unwrap(); assert_eq!(v["state"],"unlocked");assert_eq!(v["gamerscore"],10);assert!(v["unlockedAt"].is_string());
