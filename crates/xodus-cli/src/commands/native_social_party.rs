@@ -57,6 +57,37 @@ fn document(value:&Value,self_xuid:&str)->Result<Value,&'static str>{
         "changeNumber":value["metadata"]["changeNumber"].as_u64(),"transportResponse":answer,
         "joinability":value["joinability"].as_str().filter(|s|s.len()<=64)}))
 }
+// Resolve only an explicitly selected handle. A failed read is not proof
+// of expiry: even a 404 can hide a resource or be temporary.
+fn preview_party(status:u16, bytes:&[u8], player:&str)->Result<Option<String>,&'static str>{
+    match status {
+        410=>return Ok(None),
+        200=>(),
+        _=>return Err("party-preview-status"),
+    }
+    let value:Value=serde_json::from_slice(bytes).map_err(|_|"party-preview-json")?;
+    let party=id(&value["id"])?;
+    let rows=value["members"].as_array().filter(|rows|!rows.is_empty() && rows.len()<=128)
+        .ok_or("party-preview-members")?;
+    let mut seen=std::collections::HashSet::new();
+    for row in rows {
+        let member=user_id(&row["userId"]).ok_or("party-preview-member")?;
+        if member==player { return Err("party-already-active"); }
+        if !seen.insert(member) { return Err("party-preview-member"); }
+    }
+    Ok(Some(party.to_owned()))
+}
+
+fn accepted_party(value:&Value, player:&str, expected:&str)->Result<Value,&'static str>{
+    if id(&value["id"])?!=expected { return Err("party-preview-mismatch"); }
+    document(value,player)
+}
+
+fn live_gone(input:&Value,status:u16,url:&str,session:&str)->bool {
+    input["operation"]=="get" && input["liveRoster"]==true && status==410
+        && url==format!("https://party.xboxlive.com/parties/{session}/details")
+}
+
 fn default_region(value:&Value)->Result<String,&'static str>{
     let regions=value["offeringSettings"]["regions"].as_array().filter(|a|a.len()<=128).ok_or("party-region-shape")?;
     let region=regions.iter().find(|r|r["isDefault"]==true).ok_or("party-region-default")?;
@@ -84,12 +115,29 @@ pub(super) async fn request(tokens:&TokenManager,body:&str)->Result<Value,&'stat
     let(client,authorization,account,self_xuid)=xbox_session_identity(tokens).await?;
     if input["account"]!=account{return Err("account-changed");}
     let self_xuid=self_xuid.filter(|s|super::native_social::xuid(s)).ok_or("xsts-user-id")?;
+    if input.get("expectedPlayer").is_some_and(|player|player!=&self_xuid) {return Err("account-changed");}
     let session=if matches!(operation,"active"|"create"|"voice-policy"|"accept-invite"){""}else{id(&input["partyId"])?};
+    let root="https://party.xboxlive.com";
+    let expected_party=if operation=="accept-invite" {
+        let handle=id(&input["inviteId"])?;
+        let url=format!("{root}/invites/{handle}/party");
+        let response=client.get(&url)
+            .header("Authorization",&authorization).send().await.map_err(|_|"party-preview-request")?;
+        if response.url().as_str()!=url {return Err("party-preview-url");}
+        let status=response.status().as_u16();
+        if status==401 { super::profile::invalidate_social_session(tokens); }
+        let bytes=if status==200 { bounded(response,1024*1024).await? } else { Vec::new() };
+        tokens.validate_user_token_snapshot(&snapshot).map_err(|_|"account-changed")?;
+        let Some(party)=preview_party(status,&bytes,&self_xuid)? else {
+            return Ok(json!({"schema":1,"kind":"party","account":account,"operation":operation,
+                "result":{"inviteGone":true}}));
+        };
+        Some(party)
+    }else{None};
     let region=if matches!(operation,"create"|"join"|"accept-invite"){Some(relay_region(tokens,&account).await?)}else{None};
     let connection=||json!({"isBroadcasting":false,"allowedInBroadcast":false,"textToSpeechEnabled":false,
         "chat":{"connectionId":input["connectionId"],"serverNonce":input["serverNonce"]},
         "webRTC":{"transportConnectionRequest":input["offer"],"preferredRegion":region,"skipAllocation":false},"accessory":{"capabilities":0}});
-    let root="https://party.xboxlive.com";
     let request=match operation{
         "active"=>client.get(format!("{root}/users/xuid({self_xuid})/parties")),
         "get"=>client.get(format!("{root}/parties/{session}/details")),
@@ -102,7 +150,16 @@ pub(super) async fn request(tokens:&TokenManager,body:&str)->Result<Value,&'stat
             client.post(format!("{root}/parties/create")).json(&json!({"partyDetails":{"joinability":"inviteOnly"},"ownerConnection":connection()}))
         },
         "join"=>client.put(format!("{root}/parties/{session}/connection")).json(&connection()),
-        "accept-invite"=>client.put(format!("{root}/invites/{}/party/connection",id(&input["inviteId"])?)).json(&connection()),
+        "accept-invite"=>{
+            tokens.validate_user_token_snapshot(&snapshot).map_err(|_|"account-changed")?;
+            if let Some(expiry)=input.get("inviteExpiresAt") {
+                if expiry.as_i64().ok_or("party-expiry")?<=chrono::Utc::now().timestamp_millis() {
+                    return Ok(json!({"schema":1,"kind":"party","account":account,"operation":operation,
+                        "result":{"inviteGone":true}}));
+                }
+            }
+            client.put(format!("{root}/invites/{}/party/connection",id(&input["inviteId"])?)).json(&connection())
+        },
         "leave"=>client.post(format!("{root}/parties/{session}/leave")),
         "invite"=>client.post(format!("{root}/parties/{session}/invite")).json(&json!({"inviteeXuids":[input["xuid"]]})),
         "voice-policy"=>client.get(format!("https://privacy.xboxlive.com/users/xuid({self_xuid})/permission/validate?setting=CommunicateUsingVoice&target=xuid({})",input["xuid"].as_str().ok_or("voice-policy-xuid")?)).header("x-xbl-contract-version","2"),
@@ -114,6 +171,11 @@ pub(super) async fn request(tokens:&TokenManager,body:&str)->Result<Value,&'stat
     let response=json_headers(request).header("Authorization",&authorization).header("MS-CV",correlation)
         .header("X-WebRTCRelay-Alias","PartyWebRTC").send().await.map_err(|_|"party-request")?;
     let status=response.status().as_u16();
+    if live_gone(&input,status,response.url().as_str(),session) {
+        tokens.validate_user_token_snapshot(&snapshot).map_err(|_|"account-changed")?;
+        return Ok(json!({"schema":1,"kind":"party","account":account,"operation":operation,
+            "result":{"partyGone":true,"id":session}}));
+    }
     if status==401{super::profile::invalidate_social_session(tokens);}
     if !(200..=299).contains(&status){
         eprintln!("NEXUS_SOCIAL_HTTP_DIAGNOSTIC_V1 party {status}");
@@ -155,6 +217,7 @@ pub(super) async fn request(tokens:&TokenManager,body:&str)->Result<Value,&'stat
                 let sessions:Result<Vec<_>,_>=rows.iter().map(|v|id(&v["id"]).map(str::to_owned)).collect();json!({"ids":sessions?})
             },
             "voice-policy"=>json!({"isAllowed":value["isAllowed"].as_bool().ok_or("voice-policy-shape")?}),
+            "accept-invite"=>accepted_party(&value,&self_xuid,expected_party.as_deref().ok_or("party-preview-missing")?)?,
             _=>document(&value,&self_xuid)?,
         }
     };
@@ -164,6 +227,29 @@ pub(super) async fn request(tokens:&TokenManager,body:&str)->Result<Value,&'stat
 
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn gone_requires_opted_in_exact_details_read(){
+        let url="https://party.xboxlive.com/parties/test/details";
+        let input=json!({"operation":"get","liveRoster":true});
+        assert!(live_gone(&input,410,url,"test"));
+        for status in [200,401,403,404,429,500] { assert!(!live_gone(&input,status,url,"test")); }
+        assert!(!live_gone(&input,410,url,"other"));
+        assert!(!live_gone(&json!({"operation":"get"}),410,url,"test"));
+        assert!(!live_gone(&json!({"operation":"leave","liveRoster":true}),410,url,"test"));
+    }
+    #[test]fn preview_distinguishes_gone_from_unavailable_and_binds_accept_to_same_party(){
+        let party=json!({"id":"first","members":[{"userId":43}]});
+        let bytes=serde_json::to_vec(&party).unwrap();
+        assert_eq!(preview_party(200,&bytes,"42").unwrap().as_deref(),Some("first"));
+        assert!(preview_party(200,&bytes,"43").is_err());
+        assert_eq!(preview_party(410,b"","42").unwrap(),None);
+        for status in [204,301,400,401,403,404,429,500,503]{assert!(preview_party(status,&bytes,"42").is_err());}
+        for bad in [json!({}),json!({"id":"first","members":[]}),json!({"id":"first","members":[{"userId":43},{"userId":"43"}]})]{
+            assert!(preview_party(200,&serde_json::to_vec(&bad).unwrap(),"42").is_err());
+        }
+        let accepted=json!({"id":"first","members":[{"userId":43},{"userId":42}]});
+        assert!(accepted_party(&accepted,"42","other").is_err());
+        assert_eq!(accepted_party(&accepted,"42","first").unwrap()["members"][1]["xuid"],"42");
+    }
     #[test]fn only_fixed_operations_and_safe_party_ids_are_accepted(){
         assert!(validate(&json!({"account":"account","operation":"active"})).is_ok());
         for op in ["https://evil.test/","update-profile","../../me"]{assert!(validate(&json!({"account":"account","operation":op})).is_err());}
