@@ -129,17 +129,24 @@ fn invites(value:&Value)->Result<Vec<Value>,&'static str>{
         let kind=match action["SubscriptionType"].as_str(){Some("PartyInvites")=>"party",Some("GameInvites"|"GamePartyInvites"|"MultiplayerActivityGameInvites")=>"game",_=>continue};
         let launch=&action["LaunchInfo"];
         let activity=action["SubscriptionType"]=="MultiplayerActivityGameInvites";
-        let handle=text(&launch[if activity{"connectionString"}else{"mpsdHandleId"}],4096).filter(|s|!s.is_empty()).ok_or("invite-handle")?;
         let expiration=text(&launch["expirationTime"],128).ok_or("invite-expiration")?;
         let actor=&action["Actor"];
         let sender=actor["Id"].as_str().filter(|s|xuid(s)).ok_or("invite-sender")?;
+        let id=identifier(&action["SubscriptionId"])?;
+        let raw=&launch[if activity{"connectionString"}else{"mpsdHandleId"}];
+        // Current-activity invites may lack join data. Skip only that offer, never invent a handle.
+        if activity && (raw.is_null() || raw.as_str()==Some("")) { continue; }
+        let handle=text(raw,4096).filter(|s|!s.is_empty()).ok_or("invite-handle")?;
         let name=text(&actor["UniqueModernGamertag"],128).filter(|s|!s.is_empty())
             .or_else(||text(&actor["ClassicGamertag"],128).filter(|s|!s.is_empty())).unwrap_or_else(||"Xbox player".into());
         let location=&row["NotificationOptions"]["Location"];
-        output.push(json!({"id":identifier(&action["SubscriptionId"] )?,"kind":kind,"handle":handle,"handleType":if activity{"activity"}else{"mpsd"},
+        let mut item=json!({"id":id,"kind":kind,"handle":handle,"handleType":if activity{"activity"}else{"mpsd"},
             "expiration":expiration,"timestamp":text(&action["ActionTime"],64),"sender":sender,"gamertag":name,
             "titleId":text(&location["Id"],64),"titleName":text(&location["Name"],256),
-            "activationInfo":if activity{text(&launch["activationInfo"],16*1024)}else{text(&launch["gameTypes"],16*1024)}}));
+            "activationInfo":if activity{text(&launch["activationInfo"],16*1024)}else{text(&launch["gameTypes"],16*1024)}});
+        // Legacy kind + handleType cannot distinguish a game party invitation.
+        if action["SubscriptionType"]=="GameInvites" { item["gameInvite"]=json!(true); }
+        output.push(item);
     }
     Ok(output)
 }
@@ -741,8 +748,54 @@ pub async fn run(tokens: &TokenManager, action: Action) -> ExitCode {
             {"SubscriptionCategory":"Microsoft.Xbox.Multiplayer","SubscriptionType":"PartyInvites","SubscriptionId":"notification-1","ActionTime":"2026-10-23T00:00:00Z",
             "Actor":{"Id":"2","UniqueModernGamertag":"Friend","RealName":"private"},"LaunchInfo":{"mpsdHandleId":"invite-1","expirationTime":"2026-10-23T01:00:00Z"},"unused":"private"}]}]});
         let rows=invites(&value).unwrap();assert_eq!(rows[0]["kind"],"party");assert_eq!(rows[0]["handle"],"invite-1");assert!(!rows[0].to_string().contains("private"));
+        let mut fixture=value.clone();
+        for kind in ["GameInvites","GamePartyInvites","PartyInvites","MultiplayerActivityGameInvites"] {
+            fixture["items"][0]["Actions"][0]["SubscriptionType"]=json!(kind);
+            fixture["items"][0]["Actions"][0]["LaunchInfo"]["connectionString"]=json!("test");
+            let projected=invites(&fixture).unwrap();
+            assert_eq!(projected[0].get("gameInvite"),if kind=="GameInvites"{Some(&Value::Bool(true))}else{None});
+        }
         assert!(invites(&json!({"items":[{"Actions":[{"SubscriptionCategory":"Other","SubscriptionType":"PartyInvites","private":"ignore"}]}]})).unwrap().is_empty());
         assert!(invites(&json!({})).unwrap().is_empty());assert!(invites(&json!({"items":{}})).is_err());
+    }
+    #[test] fn invitations_without_activity_context_do_not_hide_other_invites() {
+        let game = json!({"NotificationOptions":{"Location":{"Id":"123","Name":"Fixture"}},"Actions":[{
+            "SubscriptionCategory":"Microsoft.Xbox.Multiplayer","SubscriptionType":"GameInvites",
+            "SubscriptionId":"game-1","Actor":{"Id":"2"},"ActionTime":"2026-10-23T00:00:00Z",
+            "LaunchInfo":{"mpsdHandleId":"12345678-1234-1234-1234-123456789abc","expirationTime":"2026-10-23T01:00:00Z"}}]});
+        let mut activity = game.clone();
+        let action = &mut activity["Actions"][0];
+        action["SubscriptionType"] = json!("MultiplayerActivityGameInvites");
+        action["SubscriptionId"] = json!("activity-1");
+        action["LaunchInfo"] = json!({"expirationTime":"2026-10-23T01:00:00Z","connectionString":"opaque"});
+        let expected = invites(&json!({"items":[game,activity]})).unwrap();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(expected[0]["gameInvite"], true);
+        assert_eq!(expected[1]["handle"], "opaque");
+        let mut empty = activity.clone();
+        empty["Actions"][0]["SubscriptionId"] = json!("activity-2");
+        for connection in [Some(json!("")), Some(Value::Null), None] {
+            let launch = &mut empty["Actions"][0]["LaunchInfo"];
+            launch.as_object_mut().unwrap().remove("connectionString");
+            if let Some(value) = connection { launch["connectionString"] = value; }
+            for rows in [json!([game,activity,empty]), json!([empty,game,activity])] {
+                assert_eq!(invites(&json!({"items":rows})), Ok(expected.clone()));
+            }
+            assert_eq!(invites(&json!({"items":[empty]})), Ok(vec![]));
+        }
+        for bad in [json!(42), json!("bad\0value")] {
+            let mut row = activity.clone();
+            row["Actions"][0]["LaunchInfo"]["connectionString"] = bad;
+            assert_eq!(invites(&json!({"items":[game,row]})), Err("invite-handle"));
+        }
+        for field in ["Actor", "SubscriptionId", "LaunchInfo"] {
+            let mut row = empty.clone();
+            row["Actions"][0][field] = Value::Null;
+            assert!(invites(&json!({"items":[game,row]})).is_err());
+        }
+        let mut bad_game = game.clone();
+        bad_game["Actions"][0]["LaunchInfo"]["mpsdHandleId"] = json!("");
+        assert_eq!(invites(&json!({"items":[bad_game]})), Err("invite-handle"));
     }
     #[test] fn accepts_only_bounded_recipient_ids_and_text() {
         for bad in ["", "../me", "1)?url=https://evil", "18446744073709551616", "0"] {assert!(!xuid(bad));}
