@@ -183,6 +183,10 @@ enum SubCommand {
         product_ids: Vec<String>,
         #[arg(long, requires = "json", conflicts_with_all = ["binding_only", "product_ids"], help = "Check missing entitlements from the PC Game Pass catalog")]
         include_pc_game_pass: bool,
+        #[arg(long, requires_all = ["read_only", "include_pc_game_pass"], value_delimiter = ',', value_parser = commands::library::parse_product_id, help = "Also check session-bound Store candidates supplied by Nexus")]
+        library_candidates: Vec<String>,
+        #[arg(long, requires_all = ["read_only", "product_ids"], help = "Return only validation and lookup states for the requested product IDs")]
+        diagnose_products: bool,
     },
     #[command(about = "Check an installed package against the Store without writing credentials or files")]
     #[command(after_help = "Nexus capabilities: store-version-read-only-v1")]
@@ -606,7 +610,7 @@ async fn run_main() -> ExitCode {
         return msixvc2_install::run(options, selection, captured).await;
     }
 
-    if let Some(SubCommand::Library { json, market, read_only: true, binding_only, product_ids, include_pc_game_pass }) = &args.command {
+    if let Some(SubCommand::Library { json, market, read_only: true, binding_only, product_ids, include_pc_game_pass, library_candidates, diagnose_products }) = &args.command {
         let Some((selection, captured)) = &portable else {
             eprintln!("NEXUS_LIBRARY_DIAGNOSTIC_V1 portable-profile-required 0 0");
             return ExitCode::FAILURE;
@@ -614,7 +618,9 @@ async fn run_main() -> ExitCode {
         if *binding_only {
             return commands::library::binding(selection, &captured.profile_root);
         }
-        let scope = commands::library::Scope::new(product_ids, *include_pc_game_pass);
+        let scope = if *diagnose_products { commands::library::Scope::Diagnostics(product_ids) }
+            else if *include_pc_game_pass { commands::library::Scope::PcGamePass(library_candidates) }
+            else { commands::library::Scope::Products(product_ids) };
         return commands::library::run_read_only(selection, &captured.profile_root, *json, market.clone(), scope).await;
     }
     if let Some(SubCommand::GameVersion { json, product, installed_version }) = &args.command {
@@ -890,6 +896,17 @@ fn saved_account_json(enabled:bool,accounts:Vec<String>,active:Option<String>)->
 #[cfg(test)]
 mod account_cli_tests {
     use super::*;
+    #[test]
+    fn library_scopes_require_explicit_read_only_and_valid_ids() {
+        let accepts = |suffix: &[&str]| CliArgs::try_parse_from(["xodus-cli", "library", "--json"].into_iter().chain(suffix.iter().copied())).is_ok();
+        assert!(accepts(&["--read-only", "--include-pc-game-pass", "--library-candidates", "BS8LFD7729CL,BVFB8CBS75R6"]));
+        assert!(accepts(&["--read-only", "--product-ids", "BS8LFD7729CL", "--diagnose-products"]));
+        assert!(!accepts(&["--product-ids", "BS8LFD7729CL", "--diagnose-products"]));
+        assert!(!accepts(&["--read-only", "--diagnose-products"]));
+        assert!(!accepts(&["--include-pc-game-pass", "--library-candidates", "BS8LFD7729CL"]));
+        assert!(!accepts(&["--read-only", "--library-candidates", "BS8LFD7729CL"]));
+        assert!(!accepts(&["--read-only", "--include-pc-game-pass", "--library-candidates", "bad"]));
+    }
     #[test]
     fn offline_permission_read_only_is_explicit_and_cannot_change_designation() {
         assert!(CliArgs::try_parse_from(["xodus-cli", "offline-pc", "--read-only"]).is_ok());

@@ -160,14 +160,35 @@ fn local_candidates(old: &SegmentFile, file: &SegmentFile, index: &HashMap<[u8;2
 async fn read_local_pages(input: &mut (impl AsyncRead + AsyncSeek + Unpin), data: &mut [u8], candidates: &[Option<u64>]) -> Vec<bool> {
     let mut read = vec![false; candidates.len()];
     let mut n = 0;
+    let mut retry_end = 0;
     while n < candidates.len() {
         let begin = n;
         n += 1;
         let Some(page) = candidates[begin] else { continue };
-        while n < candidates.len() && candidates[n] == Some(page + (n - begin) as u64) { n += 1; }
+        // A single changed page in a long sequential run need not force two
+        // extra async filesystem operations. Bridge at most one page per 16
+        // matches, and only if the next candidate continues the same extent.
+        let mut run = begin;
+        loop {
+            while n < candidates.len() && candidates[n] == Some(page + (n - begin) as u64) { n += 1; }
+            if begin < retry_end || n - run < 16 || candidates.get(n) != Some(&None)
+                || candidates.get(n + 1) != Some(&Some(page + (n + 1 - begin) as u64)) {
+                break;
+            }
+            n += 1;
+            run = n;
+        }
         if input.seek(SeekFrom::Start(page * PAGE_SIZE as u64)).await.is_ok()
             && input.read_exact(&mut data[begin * PAGE_SIZE..n * PAGE_SIZE]).await.is_ok() {
-            read[begin..n].fill(true);
+            // Holes still require authenticated network replacement. Every
+            // candidate still passes the stored-page verifier downstream.
+            if run == begin { read[begin..n].fill(true); }
+            else { for i in begin..n { read[i] = candidates[i].is_some(); } }
+        } else if run != begin {
+            // A truncated tail or unreadable gap must not invalidate earlier
+            // good spans. Retry these original extents once without bridging.
+            retry_end = n;
+            n = begin;
         }
     }
     read
@@ -257,6 +278,12 @@ fn missing_ranges(reused: &[bool]) -> Vec<std::ops::Range<usize>> {
     ranges
 }
 
+fn range_concurrency(parallel: Option<usize>, ranges: usize) -> usize {
+    // A dense window needs at most eight 1 MiB requests. Only use the
+    // existing upper bound automatically for fragmented window fetches.
+    parallel.unwrap_or(if ranges > REUSE_WINDOW / (1024 * 1024) { 8 } else { 4 }).clamp(1, 8)
+}
+
 pub(super) async fn transfer(
     xvd: &XvdFile,
     client: &reqwest::Client,
@@ -268,7 +295,7 @@ pub(super) async fn transfer(
     key: [u8; 32],
     mut offset: u64,
     mut pause: watch::Receiver<bool>,
-    parallel: usize,
+    parallel: Option<usize>,
     tx: &Sender<ProgressEvent>,
     id: usize,
     mut checkpoint: impl FnMut(resume::SyncedCheckpoint) -> io::Result<()>,
@@ -298,7 +325,9 @@ pub(super) async fn transfer(
         let writing = async {
         let LocalWindow {start,logical,mut data,reused} = current;
         use futures_util::{StreamExt, TryStreamExt};
-        let fetched: Result<Vec<_>, failure::Error> = futures_util::stream::iter(missing_ranges(&reused))
+        let ranges = missing_ranges(&reused);
+        let concurrency = range_concurrency(parallel, ranges.len());
+        let fetched: Result<Vec<_>, failure::Error> = futures_util::stream::iter(ranges)
             .map(|range| {
                 let pause = pause.clone();
                 async move {
@@ -329,7 +358,7 @@ pub(super) async fn transfer(
                 }
                 Ok((range.start * PAGE_SIZE, buffer, logical))
             }})
-            .buffer_unordered(parallel.clamp(1, 8))
+            .buffer_unordered(concurrency)
             .try_collect().await;
         let fetched = match fetched {
             Ok(fetched) => fetched,
@@ -346,8 +375,7 @@ pub(super) async fn transfer(
         pause.wait_for(|paused| !*paused).await.ok();
         let physical = if file.keep_encrypted { data.len() } else { logical as usize };
         out.write_all(&data[..physical]).await?;
-        tx.send(ProgressEvent::Traffic { network, reused: logical - network }).await.ok();
-        tx.send(ProgressEvent::Advanced { id, delta: logical }).await.ok();
+        tx.send(ProgressEvent::Traffic { id, network, reused: logical - network }).await.ok();
         offset = start + logical;
         if offset - last_checkpoint >= 32 * 1024 * 1024 {
             // Data sync can overlap the one-window lookahead. Its opaque proof
@@ -368,6 +396,89 @@ pub(super) async fn transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_update_restores_missing_encrypted_checkpoint() {
+        let bytes = [vec![3u8; PAGE_SIZE], vec![7u8; PAGE_SIZE]].concat();
+        let package = |version| HashMap::from([
+            ("Game.exe".to_owned(), SegmentFile {
+                offset: 0, length: 5000, keep_encrypted: true,
+                data_hashs: bytes.chunks_exact(PAGE_SIZE).map(|page| {
+                    let digest = msixvc::streaming::resume_digest(page);
+                    std::array::from_fn(|i| u8::from_str_radix(&digest[i*2..i*2+2], 16).unwrap())
+                }).collect(),
+            }),
+            ("manifest".to_owned(), SegmentFile {
+                offset: 8192, length: 1, keep_encrypted: false, data_hashs: vec![[version; 20]],
+            }),
+        ]);
+        let mut header = vec![0u8; 0x3000];
+        header[512..520].copy_from_slice(b"msft-xvd");
+        header[528..536].copy_from_slice(&116444736000000000u64.to_le_bytes());
+        header[652..656].copy_from_slice(&4u32.to_le_bytes());
+        let xvd = XvdFile::parse(&mut std::io::Cursor::new(header)).await.unwrap();
+        let remote = package(2);
+        for (current, corrupt) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let stage = staging(root).unwrap();
+            let path = root.join("Game.exe");
+            let local = package(if current { 2 } else { 1 });
+            let mut installed = bytes.clone();
+            if corrupt { installed[0] ^= 1; }
+            fs::write(&path, &installed).unwrap();
+            fs::write(root.join("manifest"), [if current { 2 } else { 1 }]).unwrap();
+            if current {
+                resume::Journal::open(root, "new", &remote).unwrap().checkpoint("manifest", 1).unwrap();
+            } else {
+                resume::Journal::open(root, "old", &local).unwrap().checkpoint("Game.exe", 5000).unwrap();
+            }
+            let mut jobs = pending(root, &remote, &local, false).unwrap();
+            let mut journal = resume::Journal::open(root, "new", &remote).unwrap();
+            jobs.retain(|(name, file)| !completed(&journal, root, name, file));
+            assert!(!journal.recorded("Game.exe"));
+            assert_eq!(jobs.iter().any(|(name, _)| *name == "manifest"), !current);
+            let (name, file) = jobs.into_iter().find(|(name, _)| *name == "Game.exe")
+                .expect("unchanged encrypted entry needs a checkpoint for the target package");
+            let mut out = tokio::fs::File::create(output(&stage, name).unwrap()).await.unwrap();
+            let (_sender, pause) = watch::channel(false);
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/fixture", listener.local_addr().unwrap());
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let repair = async {
+                use tokio::io::AsyncReadExt;
+                if !corrupt { return; }
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                    assert!(request.len() < 8192);
+                }
+                assert!(String::from_utf8(request).unwrap().to_lowercase().contains("range: bytes=0-4095\r\n"));
+                socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4096\r\nContent-Range: bytes 0-4095/8192\r\nConnection: close\r\n\r\n").await.unwrap();
+                socket.write_all(&bytes[..PAGE_SIZE]).await.unwrap();
+            };
+            let download = transfer(&xvd, &client, &url, &path, local.get(name), file,
+                &mut out, [0; 32], 0, pause, Default::default(), &tx, 0, |_| Ok(()));
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let (result, ()) = tokio::join!(download, repair);
+                result.unwrap();
+            }).await.unwrap();
+            assert!(!journal.recorded(name));
+            assert_eq!(fs::read(&path).unwrap(), installed);
+            out.flush().await.unwrap();
+            commit(&stage, root, name).unwrap();
+            journal.checkpoint(name, file.length).unwrap();
+            let reopened = resume::Journal::open(root, "new", &remote).unwrap();
+            assert!(completed(&reopened, root, name, file));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            let mut next = pending(root, &remote, &remote, false).unwrap();
+            next.retain(|(n, f)| !completed(&reopened, root, n, f));
+            assert!(next.is_empty());
+        }
+    }
+
     #[test]
     fn streaming_update_completed_never_skips_zero_length_or_oversized_replacements() {
         let root = tempfile::tempdir().unwrap();
@@ -496,7 +607,7 @@ mod tests {
             let (tx, _rx) = tokio::sync::mpsc::channel(16);
             tokio::time::timeout(std::time::Duration::from_secs(2), transfer(&xvd, &reqwest::Client::new(),
                 "http://127.0.0.1:9/must-not-download", &installed, Some(&file), &file,
-                &mut out, [0;32], offset, pause, 4, &tx, 0, |_| Ok(()))).await.unwrap().unwrap();
+                &mut out, [0;32], offset, pause, Some(4), &tx, 0, |_| Ok(()))).await.unwrap().unwrap();
             out.flush().await.unwrap();
             assert_eq!(fs::read(&target).unwrap(), bytes, "the physical ciphertext tail must not be truncated to 5000 logical bytes");
             assert_eq!(fs::read(&installed).unwrap(), bytes);
@@ -627,7 +738,7 @@ mod tests {
                     [0; 32],
                     initial as u64,
                     pause,
-                    4,
+                    Some(4),
                     &tx,
                     0,
                     |n| {
@@ -649,6 +760,7 @@ mod tests {
                 if let ProgressEvent::Traffic {
                     network: n,
                     reused: r,
+                    ..
                 } = event
                 {
                     network += n;

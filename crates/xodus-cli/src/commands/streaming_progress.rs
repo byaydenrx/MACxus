@@ -102,9 +102,12 @@ struct State {
 impl State {
     fn apply(&mut self, event: ProgressEvent) -> bool {
         match event {
-            ProgressEvent::Traffic { network, reused } => {
+            ProgressEvent::Traffic { id, network, reused } => {
                 let traffic=self.traffic.get_or_insert((0,0));
                 traffic.0=traffic.0.saturating_add(network); traffic.1=traffic.1.saturating_add(reused);
+                // Never let a reporting tick split the breakdown from the
+                // corresponding output window. Saved offsets remain separate.
+                return self.apply(ProgressEvent::Advanced { id, delta: network.saturating_add(reused) });
             }
             ProgressEvent::Started { id, total, .. } => {
                 self.files.insert(id, (0, total));
@@ -256,6 +259,19 @@ mod tests {
         assert_eq!(complete["completedBytes"], 140);
         assert_eq!(complete["installFormat"], "MSIXVC2");
         assert_eq!(complete["launchAvailable"], false);
+    }
+
+    #[test]
+    fn streaming_progress_update_window_is_atomic_with_its_breakdown() {
+        let mut state = State::default();
+        state.apply(ProgressEvent::UpdateRemaining { name: String::new(), total: 100 });
+        state.apply(ProgressEvent::Started { id: 4, name: String::new(), total: 100 });
+        state.apply(ProgressEvent::Advanced { id: 4, delta: 10 });
+        state.apply(ProgressEvent::Traffic { id: 4, network: 1, reused: 79 });
+        let frame = state.record(1, 0);
+        assert_eq!(frame["completedBytes"], 90);
+        assert_eq!(frame["networkBytes"], 1);
+        assert_eq!(frame["reusedBytes"], 79);
     }
 
     #[test]
