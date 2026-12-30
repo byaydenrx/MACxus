@@ -49,18 +49,18 @@ fn pending_files<'a>(
             !file.data_hashs.is_empty() && file.data_hashs == old.data_hashs
                 && file.length == old.length && file.keep_encrypted == old.keep_encrypted
         });
-        let needs_repair = if unchanged && file.keep_encrypted {
-            // Matching package metadata alone does not prove that the on-disk
-            // ciphertext still includes the full final page.
+        if unchanged && file.keep_encrypted {
+            // Validate paths before journal replay, but defer the skip decision
+            // to update::completed: a new package drops the old checkpoint.
             let target = resume::target(root, name)?;
             match std::fs::metadata(target) {
-                Ok(metadata) if metadata.is_file() => metadata.len() < file.stored_length()?,
+                Ok(metadata) if metadata.is_file() => { file.stored_length()?; }
                 Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "package image is not a regular file")),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-        } else { false };
-        if !unchanged || needs_repair { pending.push((name, file)); }
+        }
+        if !unchanged || file.keep_encrypted { pending.push((name, file)); }
     }
     Ok(pending)
 }
@@ -73,7 +73,7 @@ enum ProgressEvent {
     UpdateStatus { name: String },
     Paused { paused: bool },
     Completed { success: bool },
-    Traffic { network: u64, reused: u64 },
+    Traffic { id: usize, network: u64, reused: u64 },
     #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
     Msixvc2Plan { total: u64, logical: u64 },
     #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
@@ -314,7 +314,12 @@ where
                 ProgressEvent::UpdateStatus { name } => {
                     total_progess.set_message(name);
                 }
-                ProgressEvent::Paused { .. } | ProgressEvent::Traffic { .. } => {}
+                ProgressEvent::Paused { .. } => {}
+                ProgressEvent::Traffic { id, network, reused } => {
+                    let delta = network.saturating_add(reused);
+                    if let Some(bar) = bars.get(&id) { bar.inc(delta); }
+                    total_progess.inc(delta);
+                }
                 #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
                 ProgressEvent::Msixvc2Plan { .. } | ProgressEvent::Msixvc2Received(_) | ProgressEvent::Msixvc2Writing => {}
                 ProgressEvent::Completed { .. } => break,
@@ -591,7 +596,7 @@ where
     };
     if stage.is_some() {
         eprintln!("Update plan: {} bytes in changed files; {} bytes of extra disk space. Files are staged one at a time; verified local pages are reused, only gaps are downloaded.",total_size,required_free_space);
-        tx.send(ProgressEvent::Traffic {network:0,reused:0}).await.ok();
+        tx.send(ProgressEvent::Traffic {id:0,network:0,reused:0}).await.ok();
     }
     let available_free_space = match available_space(out) {
         Ok(space) => space,
@@ -739,7 +744,7 @@ where
 
             if stage.is_some() && !url.starts_with("file://") {
                 update::transfer(remote_xvd_ref,&client,url,&resume::target(out,&job.name)?,old,
-                    full_content,&mut fout,*full_key,offset,pause.clone(),parallel.unwrap_or(4),&tx,id,
+                    full_content,&mut fout,*full_key,offset,pause.clone(),parallel,&tx,id,
                     |synced|journal.lock().unwrap().checkpoint_synced(&job.name,synced)).await?;
             } else if let Some(fpath) = url.strip_prefix("file://") {
                 let mut i = File::open(&fpath).await?;
