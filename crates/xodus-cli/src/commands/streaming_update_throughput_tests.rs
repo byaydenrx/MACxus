@@ -54,12 +54,12 @@ async fn streaming_update_pipeline_checkpoint_failure_is_not_retried() {
     let (_control,pause)=watch::channel(false);let (tx,mut rx)=tokio::sync::mpsc::channel(64);
     let mut calls=0;
     let result=transfer(&xvd().await,&reqwest::Client::new(),"http://127.0.0.1:1/not-requested",
-        &source,Some(&file),&file,&mut out,[0;32],0,pause,8,&tx,0,|proof|{
+        &source,Some(&file),&file,&mut out,[0;32],0,pause,Some(8),&tx,0,|proof|{
             assert_eq!(proof.position(),32*1024*1024);calls+=1;Err(io::Error::other("synthetic journal failure"))
         }).await;
     assert!(result.is_err());assert_eq!(calls,1,"journal failures must not trigger an implicit retry");
     out.flush().await.unwrap();assert_eq!(fs::metadata(target).unwrap().len(),32*1024*1024);
-    let mut reused=0;while let Ok(event)=rx.try_recv(){if let ProgressEvent::Traffic {network,reused:r}=event {assert_eq!(network,0);reused+=r;}}
+    let mut reused=0;while let Ok(event)=rx.try_recv(){if let ProgressEvent::Traffic {network,reused:r,..}=event {assert_eq!(network,0);reused+=r;}}
     assert_eq!(reused,32*1024*1024);
 }
 
@@ -81,7 +81,7 @@ async fn streaming_update_pipeline_pause_keeps_lookahead_out_of_progress_and_res
     let (tx,mut rx)=tokio::sync::mpsc::channel(64);
     let client=reqwest::Client::new();let xvd=xvd().await;
     let operation=failure::run_or_cancel(stopped,transfer(&xvd,&client,"http://127.0.0.1:1/not-requested",
-        &source,Some(&file),&file,&mut out,[0;32],0,pause.clone(),8,&tx,0,|proof|{
+        &source,Some(&file),&file,&mut out,[0;32],0,pause.clone(),Some(8),&tx,0,|proof|{
             let position=proof.position();journal.checkpoint_synced("staged",proof)?;
             if position==32*1024*1024 {control.send(true).unwrap();if let Some(done)=done.take(){done.send(()).unwrap();}}
             Ok(())
@@ -92,12 +92,12 @@ async fn streaming_update_pipeline_pause_keeps_lookahead_out_of_progress_and_res
     let (result,())=tokio::time::timeout(std::time::Duration::from_secs(5),async{tokio::join!(operation,driver)}).await.unwrap();
     assert!(result.is_err());out.flush().await.unwrap();
     assert_eq!(journal.offset("staged",file.length),32*1024*1024);
-    let mut reused=0;while let Ok(event)=rx.try_recv(){if let ProgressEvent::Traffic {network,reused:r}=event {assert_eq!(network,0);reused+=r;}}
+    let mut reused=0;while let Ok(event)=rx.try_recv(){if let ProgressEvent::Traffic {network,reused:r,..}=event {assert_eq!(network,0);reused+=r;}}
     assert_eq!(reused,32*1024*1024,"prefetched final MiB is not progress");
     control.send(false).unwrap();let offset=journal.offset("staged",file.length);
     assert_eq!(resume::prepare_output(&mut out,offset,&file).await.unwrap(),offset);
     transfer(&xvd,&client,"http://127.0.0.1:1/not-requested",&source,Some(&file),&file,
-        &mut out,[0;32],offset,pause,8,&tx,0,|proof|journal.checkpoint_synced("staged",proof)).await.unwrap();
+        &mut out,[0;32],offset,pause,Some(8),&tx,0,|proof|journal.checkpoint_synced("staged",proof)).await.unwrap();
     out.flush().await.unwrap();journal.checkpoint("staged",file.length).unwrap();
     assert_eq!(fs::read(target).unwrap(),body);
     assert_eq!(journal.offset("staged",file.length),file.length);
@@ -136,11 +136,11 @@ async fn streaming_update_reused_disk_benchmark() {
     let started=std::time::Instant::now();
     let mut checkpoints=0;
     transfer(&xvd,&client,"http://127.0.0.1:1/not-requested",&source,Some(&file),&file,&mut out,
-        [0;32],0,pause,8,&tx,0,|p|{checkpoints+=1;journal.checkpoint_synced("staged",p)}).await.unwrap();
+        [0;32],0,pause,Some(8),&tx,0,|p|{checkpoints+=1;journal.checkpoint_synced("staged",p)}).await.unwrap();
     out.flush().await.unwrap();journal.checkpoint("staged",file.length).unwrap();
     let elapsed=started.elapsed().as_secs_f64();
     drop(tx);let mut network=0;let mut reused=0;
-    while let Some(event)=rx.recv().await {if let ProgressEvent::Traffic {network:n,reused:r}=event {network+=n;reused+=r;}}
+    while let Some(event)=rx.recv().await {if let ProgressEvent::Traffic {network:n,reused:r,..}=event {network+=n;reused+=r;}}
     assert_eq!((network,reused),(0,file.length));assert_eq!(checkpoints,16);
     assert_eq!(journal.offset("staged",file.length),file.length);
     let mut a=fs::File::open(source).unwrap();let mut b=fs::File::open(target).unwrap();
@@ -165,6 +165,37 @@ async fn xvd() -> XvdFile {
     XvdFile::parse(&mut std::io::Cursor::new(header))
         .await
         .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "synthetic sparse local reads, no network or game"]
+async fn streaming_update_sparse_read_benchmark() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("local");
+    let mut data = vec![0; REUSE_WINDOW];
+    for (n, page) in data.chunks_mut(PAGE_SIZE).enumerate() {
+        page.fill((n % 251) as u8);
+    }
+    fs::write(&path, &data).unwrap();
+    let mut source = tokio::fs::File::open(&path).await.unwrap();
+    let mut output = vec![0; REUSE_WINDOW];
+    for interval in [0, 64] {
+        let candidates: Vec<_> = (0..data.len()/PAGE_SIZE)
+            .map(|n| (interval == 0 || n % interval != 0).then_some(n as u64)).collect();
+        let mut times = Vec::new();
+        for _ in 0..13 {
+            let start = std::time::Instant::now();
+            let read = read_local_pages(&mut source, &mut output, &candidates).await;
+            times.push(start.elapsed().as_micros());
+            for (n, reused) in read.into_iter().enumerate() {
+                assert_eq!(reused, candidates[n].is_some());
+                let range = n*PAGE_SIZE..(n+1)*PAGE_SIZE;
+                if reused {assert_eq!(output[range.clone()], data[range]);}
+            }
+        }
+        times.sort_unstable();
+        eprintln!("local 8MiB gap interval={interval} median={} us samples={times:?}", times[6]);
+    }
 }
 
 #[tokio::test]
@@ -213,6 +244,17 @@ async fn streaming_update_throughput_prefers_same_position_and_reads_contiguous_
     );
     assert_eq!(output, data);
     assert_eq!((reader.bytes, reader.reads), (data.len(), 1));
+    let mut sparse = candidates[..64].to_vec();
+    sparse[16] = None;
+    sparse[33] = None;
+    sparse[50] = Some(100);
+    let read = read_local_pages(&mut reader, &mut output, &sparse).await;
+    assert_eq!(read, sparse.iter().map(Option::is_some).collect::<Vec<_>>());
+    assert_eq!(reader.reads, 4, "one bridged extent, relocation, original extent");
+    let mut truncated = std::io::Cursor::new(vec![3; PAGE_SIZE * 16]);
+    let read = read_local_pages(&mut truncated, &mut output, &sparse[..32]).await;
+    assert!(read[..16].iter().all(|b| *b));
+    assert!(!read[16..].iter().any(|b| *b));
     let partial = read_local_pages(
         &mut reader,
         &mut [0; PAGE_SIZE * 4],
@@ -247,6 +289,16 @@ fn streaming_update_throughput_ranges_cover_all_gaps_once_with_bounded_memory() 
     islands[0] = false;
     islands[100] = false;
     assert_eq!(missing_ranges(&islands), vec![0..1, 100..101]);
+}
+
+#[test]
+fn streaming_update_auto_parallel_only_for_fragmented_windows() {
+    for ranges in [0, 1, 4, 8, 9, 45] {
+        assert_eq!(range_concurrency(None, ranges), if ranges > 8 { 8 } else { 4 });
+        for streams in [0usize, 1, 2, 4, 7, 8, 16] {
+            assert_eq!(range_concurrency(Some(streams), ranges), streams.clamp(1, 8));
+        }
+    }
 }
 
 async fn server(
@@ -298,6 +350,48 @@ async fn server(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streaming_update_sparse_mixed_replaces_gaps_and_corrupt_local_pages() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("staged");
+    let mut local = vec![0; REUSE_WINDOW];
+    for (n, page) in local.chunks_mut(PAGE_SIZE).enumerate() {
+        page[..8].copy_from_slice(&(n as u64).to_le_bytes());
+    }
+    let describe = |bytes: &[u8]| {
+        let mut file = segment(bytes.len(), true);
+        for page in bytes.chunks_exact(PAGE_SIZE) {
+            let digest = msixvc::streaming::resume_digest(page);
+            file.data_hashs.push(std::array::from_fn(|n|u8::from_str_radix(&digest[n*2..n*2+2],16).unwrap()));
+        }
+        file
+    };
+    let old = describe(&local);
+    let mut remote = local.clone();
+    for page in remote.chunks_mut(PAGE_SIZE).skip(32).step_by(64) { page[8] = 1; }
+    let file = describe(&remote);
+    local[64*PAGE_SIZE] = 99; // Same manifest hash but damaged on disk.
+    fs::write(&source, &local).unwrap();
+    let body = Arc::new(remote);
+    let client = reqwest::Client::new();
+    let xvd = xvd().await;
+    for (streams, expected) in [(Some(4), 4), (None, 8), (Some(1), 1), (None, 8), (Some(2), 2)] {
+        let (url, task) = server(body.clone(), 33, expected, None).await;
+        let mut out = tokio::fs::File::create(&target).await.unwrap();
+        let (_control, pause) = watch::channel(false);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        tokio::time::timeout(std::time::Duration::from_secs(10), transfer(&xvd, &client, &url,
+            &source, Some(&old), &file, &mut out, [0;32], 0, pause, streams, &tx, 7, |_| Ok(()))).await.unwrap().unwrap();
+        out.flush().await.unwrap();
+        out.sync_all().await.unwrap();
+        assert_eq!(task.await.unwrap(), expected);
+        assert_eq!(fs::read(&target).unwrap(), *body);
+        assert!(matches!(rx.try_recv().unwrap(), ProgressEvent::Traffic {network, reused, ..}
+            if network == 33 * PAGE_SIZE as u64 && network + reused == file.length));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn streaming_update_throughput_parallel_ranges_preserve_plain_and_ciphertext_tails() {
     for encrypted in [false, true] {
         for parallel in [1usize, 2, 8] {
@@ -328,7 +422,7 @@ async fn streaming_update_throughput_parallel_ranges_preserve_plain_and_cipherte
                     [0; 32],
                     0,
                     pause,
-                    parallel,
+                    Some(parallel),
                     &tx,
                     0,
                     |p| {
@@ -351,7 +445,7 @@ async fn streaming_update_throughput_parallel_ranges_preserve_plain_and_cipherte
             drop(tx);
             let mut network = 0;
             while let Some(event) = rx.recv().await {
-                if let ProgressEvent::Traffic { network: n, reused } = event {
+                if let ProgressEvent::Traffic { network: n, reused, .. } = event {
                     network += n;
                     assert_eq!(reused, 0);
                 }
@@ -393,7 +487,7 @@ async fn streaming_update_throughput_failed_window_resumes_only_durable_contiguo
             [0; 32],
             0,
             pause.clone(),
-            4,
+            Some(4),
             &tx,
             0,
             |p| journal.checkpoint_synced("staged", p),
@@ -423,7 +517,7 @@ async fn streaming_update_throughput_failed_window_resumes_only_durable_contiguo
             [0; 32],
             offset,
             pause,
-            4,
+            Some(4),
             &tx,
             0,
             |p| journal.checkpoint_synced("staged", p),
@@ -490,7 +584,7 @@ async fn streaming_update_throughput_pause_and_cancellation_never_claim_prefetch
             [0; 32],
             0,
             pause,
-            4,
+            Some(4),
             &tx,
             0,
             |p| {

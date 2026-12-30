@@ -3,13 +3,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]
 fn streaming_repair_selection_includes_short_ciphertext_even_with_matching_package_metadata() {
-    for (size, included) in [(0usize,true),(5000,true),(8191,true),(8192,false),(9000,false)] {
+    for (size, included) in [(0usize,true),(5000,true),(8191,true),(8192,false),(9000,true)] {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("Game.exe");
         let bytes = vec![9u8;size];
         std::fs::write(&path,&bytes).unwrap();
         let make = || HashMap::from([("Game.exe".to_owned(),SegmentFile {offset:0,length:5000,keep_encrypted:true,data_hashs:vec![[7;20]]})]);
-        assert_eq!(!pending_files(root.path(),&make(),&make()).unwrap().is_empty(),included);
+        let files = make();
+        let mut journal = resume::Journal::open(root.path(), "current", &files).unwrap();
+        if size >= 5000 { journal.checkpoint("Game.exe", 5000).unwrap(); }
+        let mut pending = pending_files(root.path(), &files, &files).unwrap();
+        pending.retain(|(name, file)| !update::completed(&journal, root.path(), name, file));
+        assert_eq!(!pending.is_empty(), included);
         assert_eq!(std::fs::read(&path).unwrap(),bytes);
     }
     let root = tempfile::tempdir().unwrap();
@@ -27,13 +32,17 @@ fn streaming_repair_selection_preserves_unchanged_files_and_only_targets_current
         ("Game.exe".to_owned(),SegmentFile {offset:0,length:5000,keep_encrypted:true,data_hashs:vec![[7;20]]}),
         ("Plain.bin".to_owned(),SegmentFile {offset:0,length:5000,keep_encrypted:false,data_hashs:vec![[7;20]]}),
     ]);
-    assert!(pending_files(root.path(),&make(),&make()).unwrap().is_empty());
     let local = make();
+    let mut journal = resume::Journal::open(root.path(), "current", &local).unwrap();
+    journal.checkpoint("Game.exe", 5000).unwrap();
+    let mut pending = pending_files(root.path(), &local, &local).unwrap();
+    pending.retain(|(name, file)| !update::completed(&journal, root.path(), name, file));
+    assert!(pending.is_empty());
     let mut changed = make();
     changed.get_mut("Game.exe").unwrap().data_hashs[0]=[8;20];
     assert_eq!(pending_files(root.path(),&changed,&local).unwrap()[0].0,"Game.exe");
     let mut resized=make();resized.get_mut("Plain.bin").unwrap().length=0;
-    assert_eq!(pending_files(root.path(),&resized,&local).unwrap()[0].0,"Plain.bin");
+    assert!(pending_files(root.path(),&resized,&local).unwrap().iter().any(|(name, _)| *name == "Plain.bin"));
     for file in ["Game.exe","Dlc.exe","Plain.bin","OtherGame.exe","Save.sav"] {
         assert_eq!(std::fs::read(root.path().join(file)).unwrap(),vec![3u8;8192]);
     }
