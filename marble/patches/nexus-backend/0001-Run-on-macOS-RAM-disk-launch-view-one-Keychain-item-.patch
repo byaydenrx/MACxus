@@ -1,0 +1,2065 @@
+From baf85e76c4d6ad66a75acc916ba2cae3598ed7ba Mon Sep 17 00:00:00 2001
+From: byaydenrx <byaydenrx@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:24:41 -0500
+Subject: [PATCH 1/3] Run on macOS: RAM disk launch view, one Keychain item,
+ MSIXVC2 installs
+
+Carries the MACxus Mac patches (MIT) forward to 0.2.24 and turns on MSIXVC2
+installs, which only used three Linux-only file calls. Retries a lock file
+that APFS reports as missing while another process creates it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Cargo.lock                                    |   1 +
+ crates/msixvc/src/msixvc2.rs                  |   2 +-
+ crates/msixvc/src/msixvc2/stage/dir.rs        |   7 +-
+ crates/nexus-portable-credentials/src/fsx.rs  |   9 +-
+ crates/xodus-cli/Cargo.toml                   |   6 +
+ crates/xodus-cli/src/commands/run.rs          | 671 +++++++++++++++++-
+ crates/xodus-cli/src/commands/streaming.rs    |  12 +-
+ .../src/commands/streaming_preflight_tests.rs |   2 +
+ .../src/commands/streaming_progress.rs        |   8 +-
+ .../src/commands/streaming_resume.rs          |   2 +
+ crates/xodus-cli/src/main.rs                  |  31 +-
+ crates/xodus-cli/src/msixvc2_install.rs       |  57 +-
+ crates/xodus-cli/src/role.rs                  |  27 +
+ crates/xodus-service/src/connection/peer.rs   |   2 +
+ crates/xodus-service/src/lib.rs               | 119 ++++
+ crates/xodus-service/src/main.rs              | 112 +--
+ crates/xodus-service/src/utils.rs             |  19 +-
+ .../src/api/live/device_response_tests.rs     |   4 +-
+ crates/xodus/src/lib.rs                       |   1 +
+ crates/xodus/src/secrets.rs                   |   7 +-
+ crates/xodus/src/secrets_bundle.rs            | 244 +++++++
+ crates/xodus/src/tokens/session.rs            |  33 +-
+ crates/xodus/src/tokens/transaction.rs        |  17 +-
+ scripts/test-macos.sh                         |  24 +
+ 24 files changed, 1229 insertions(+), 188 deletions(-)
+ create mode 100644 crates/xodus-cli/src/role.rs
+ create mode 100644 crates/xodus-service/src/lib.rs
+ create mode 100644 crates/xodus/src/secrets_bundle.rs
+ create mode 100755 scripts/test-macos.sh
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 7eca9bc..c526a45 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -7837,6 +7837,7 @@ dependencies = [
+  "xodus",
+  "xodus-dlc-projection-host",
+  "xodus-portable-provider",
++ "xodus-service",
+  "zeroize",
+ ]
+ 
+diff --git a/crates/msixvc/src/msixvc2.rs b/crates/msixvc/src/msixvc2.rs
+index ecedc02..26bdb85 100644
+--- a/crates/msixvc/src/msixvc2.rs
++++ b/crates/msixvc/src/msixvc2.rs
+@@ -55,7 +55,7 @@ pub mod opc;
+ #[cfg(feature = "opc-verification")]
+ mod opc_xml;
+ pub mod segment;
+-#[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+ pub mod stage;
+ 
+ use std::collections::HashSet;
+diff --git a/crates/msixvc/src/msixvc2/stage/dir.rs b/crates/msixvc/src/msixvc2/stage/dir.rs
+index f15eb1c..4339184 100644
+--- a/crates/msixvc/src/msixvc2/stage/dir.rs
++++ b/crates/msixvc/src/msixvc2/stage/dir.rs
+@@ -7,6 +7,9 @@ use std::fs::File;
+ use std::io::{self, Write};
+ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+ 
++/// `dev_t` differs per system (u64 on Linux, i32 on macOS).
++type Device = rustix::fs::Dev;
++
+ use rustix::fs::{
+     Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, Uid, flock, fstat, fsync, mkdirat,
+     openat, renameat_with,
+@@ -47,7 +50,7 @@ fn invalid() -> io::Error {
+ }
+ 
+ /// Require a real directory on `dev`, owned by `uid` with the given permission bound.
+-fn check_dir(fd: BorrowedFd<'_>, dev: u64, uid: Uid, forbidden: Mode) -> io::Result<()> {
++fn check_dir(fd: BorrowedFd<'_>, dev: Device, uid: Uid, forbidden: Mode) -> io::Result<()> {
+     let st = fstat(fd).map_err(io::Error::from)?;
+     if FileType::from_raw_mode(st.st_mode) != FileType::Directory
+         || st.st_dev != dev
+@@ -81,7 +84,7 @@ fn validate(rel: &str) -> io::Result<Vec<&str>> {
+ /// An exclusively created, owner-private staging directory.
+ pub(super) struct StageDir {
+     fd: OwnedFd,
+-    dev: u64,
++    dev: Device,
+     uid: Uid,
+ }
+ 
+diff --git a/crates/nexus-portable-credentials/src/fsx.rs b/crates/nexus-portable-credentials/src/fsx.rs
+index afdecc5..fb0f9c4 100644
+--- a/crates/nexus-portable-credentials/src/fsx.rs
++++ b/crates/nexus-portable-credentials/src/fsx.rs
+@@ -34,6 +34,11 @@ fn euid() -> u32 {
+     unsafe { libc::geteuid() }
+ }
+ 
++#[cfg(target_os = "macos")]
++unsafe fn errno_location() -> *mut libc::c_int { unsafe { libc::__error() } }
++#[cfg(not(target_os = "macos"))]
++unsafe fn errno_location() -> *mut libc::c_int { unsafe { libc::__errno_location() } }
++
+ fn errno() -> i32 {
+     io::Error::last_os_error().raw_os_error().unwrap_or(0)
+ }
+@@ -109,7 +114,7 @@ impl Dir {
+     /// Create `name` (0700) inside this directory, or accept a validated one.
+     pub(crate) fn child_dir(&self, name: &str) -> Result<Dir> {
+         let n = cstr(name)?;
+-        let rc = unsafe { libc::mkdirat(self.file.as_raw_fd(), n.as_ptr(), DIR_MODE) };
++        let rc = unsafe { libc::mkdirat(self.file.as_raw_fd(), n.as_ptr(), DIR_MODE as libc::mode_t) };
+         if rc != 0 {
+             let code = errno();
+             if code != libc::EEXIST {
+@@ -305,7 +310,7 @@ impl Dir {
+         loop {
+             // Distinguish "end of stream" from "read error": readdir returning
+             // NULL is ambiguous, so reset errno first and inspect it on NULL.
+-            unsafe { *libc::__errno_location() = 0 };
++            unsafe { *errno_location() = 0 };
+             let entry = unsafe { libc::readdir(stream) };
+             if entry.is_null() {
+                 let code = errno();
+diff --git a/crates/xodus-cli/Cargo.toml b/crates/xodus-cli/Cargo.toml
+index bf954b9..71439be 100644
+--- a/crates/xodus-cli/Cargo.toml
++++ b/crates/xodus-cli/Cargo.toml
+@@ -5,6 +5,7 @@ edition = "2024"
+ default-run = "xodus-cli"
+ 
+ [dependencies]
++xodus-service = { path = "../xodus-service", default-features = false }
+ xodus = { path = "../xodus", default-features = false }
+ xodus-portable-provider = { path = "../xodus-portable-provider" }
+ msixvc = { path = "../msixvc" }
+@@ -49,3 +50,8 @@ tokio_console = ["dep:console-subscriber"]
+ # Forwarded explicitly so the portable build (--no-default-features) cannot pull
+ # the legacy desktop D-Bus/X11 keyring back in through xodus defaults.
+ linux-keyring = ["xodus/linux-keyring"]
++
++# macOS: SIGTERM/SIGHUP must also reach the handler so the RAM disk launch view
++# (decrypted images) is synced back and detached.
++[target.'cfg(target_os = "macos")'.dependencies]
++ctrlc = { version = "3.5.2", features = ["termination"] }
+diff --git a/crates/xodus-cli/src/commands/run.rs b/crates/xodus-cli/src/commands/run.rs
+index 2056c13..e7d4390 100644
+--- a/crates/xodus-cli/src/commands/run.rs
++++ b/crates/xodus-cli/src/commands/run.rs
+@@ -36,6 +36,7 @@ async fn playfab_auth_header(client: &reqwest::Client, tokens: &TokenManager) ->
+     xodus::api::xbox::get_xsts_auth_header(xsts).ok()
+ }
+ 
++#[cfg_attr(target_os = "macos", allow(dead_code))]
+ const LAUNCH_STUB_SUFFIX: &str = ".xodus-launch.exe";
+ const LAUNCH_VIEW_PREFIXES: [&str; 3] = [".xodus-chain-", ".xodus-offline-", ".xodus-mounts-"];
+ const LAUNCH_VIEW_LOCK_SUFFIX: &str = ".lock";
+@@ -401,6 +402,7 @@ fn wine_exit_code(status: std::process::ExitStatus) -> u8 {
+ 
+ // Real files in a full launch view must not be redirected back into memfds.
+ // Keep source mappings and encrypted DLL mappings; no title/EAC special case.
++#[cfg_attr(target_os = "macos", allow(dead_code))]
+ fn launch_file_maps(
+     fds: &[(&String, RawFd)],
+     source: &Path,
+@@ -582,6 +584,7 @@ fn launch_view_directory(source_root: &Path, prefix: &str) -> std::io::Result<La
+     swept_launch_view(source_root, &std::env::temp_dir(), prefix)
+ }
+ 
++#[cfg_attr(target_os = "macos", allow(dead_code))]
+ fn create_launch_chain_mirror(
+     source_root: &Path,
+     entry_suffix: &str,
+@@ -636,6 +639,7 @@ fn create_launch_chain_mirror(
+     Ok((mirror, entry, executable_count, bytes))
+ }
+ 
++#[cfg_attr(target_os = "macos", allow(dead_code))]
+ fn create_launch_mirror(
+     source_root: &Path,
+     entry_suffix: &str,
+@@ -749,6 +753,303 @@ fn write_launch_stub(stub_path: &Path, fd: RawFd, materialize: bool) -> std::io:
+     Ok(image_len)
+ }
+ 
++// Once the launcher has quit, stderr is a closed pipe and Rust ignores
++// SIGPIPE, so eprintln! would panic with EPIPE and skip the RAM-disk cleanup.
++// macOS cleanup paths log through this instead and drop write errors.
++#[cfg(target_os = "macos")]
++macro_rules! log_err {
++    ($($arg:tt)*) => {{
++        use std::io::Write as _;
++        let _ = writeln!(std::io::stderr(), $($arg)*);
++    }};
++}
++
++// A stop (SIGINT/SIGTERM/SIGHUP) can arrive while images are still being
++// decrypted, before Wine exists. The handler records it; once Wine runs, it
++// is forwarded to Wine so the normal sync-back and cleanup path follows.
++#[cfg(target_os = "macos")]
++#[derive(Default)]
++struct LaunchInterrupt {
++    requested: std::sync::atomic::AtomicBool,
++    wine_pid: std::sync::atomic::AtomicU32,
++}
++
++#[cfg(target_os = "macos")]
++impl LaunchInterrupt {
++    /// Signal handler body; returns the Wine pid to forward SIGINT to, if any.
++    fn on_signal(&self) -> Option<u32> {
++        use std::sync::atomic::Ordering::SeqCst;
++        self.requested.store(true, SeqCst);
++        Some(self.wine_pid.load(SeqCst)).filter(|pid| *pid > 0)
++    }
++
++    fn stop_requested(&self) -> bool {
++        self.requested.load(std::sync::atomic::Ordering::SeqCst)
++    }
++
++    /// Registers Wine; true when a stop arrived before the handler could see
++    /// the pid, so the caller must stop Wine itself.
++    fn wine_started(&self, pid: u32) -> bool {
++        use std::sync::atomic::Ordering::SeqCst;
++        self.wine_pid.store(pid, SeqCst);
++        self.requested.load(SeqCst)
++    }
++}
++
++#[cfg(target_os = "macos")]
++fn interrupt_wine(pid: u32) {
++    if pid > 0 {
++        let _ = kill(Pid::from_raw(pid as i32), Signal::SIGINT);
++    }
++}
++
++// Exit status of a launch stopped before the game started (128 + SIGINT).
++#[cfg(target_os = "macos")]
++const STOPPED_BEFORE_LAUNCH: u8 = 130;
++
++// CrossOver's Wine has no WINE_DLL_FILE_MAP/WINE_EXE_FILE_MAP, so on macOS every
++// encrypted image (exe and dll) must exist as a real decrypted file.
++#[cfg(target_os = "macos")]
++fn macos_decrypted_files(encrypted: &[(&String, RawFd)]) -> std::io::Result<HashMap<PathBuf, RawFd>> {
++    encrypted.iter().map(|(name, fd)| Ok((checked_relative_path(name)?, *fd))).collect()
++}
++
++#[cfg(target_os = "macos")]
++fn collect_directories(root: &Path, relative: &Path, found: &mut HashSet<PathBuf>) -> std::io::Result<()> {
++    for item in std::fs::read_dir(root.join(relative))? {
++        let item = item?;
++        if item.file_type()?.is_dir() {
++            let child = relative.join(item.file_name());
++            collect_directories(root, &child, found)?;
++            found.insert(child);
++        }
++    }
++    Ok(())
++}
++
++// Rebuilds the package tree in `view_root` with real directories, decrypted
++// encrypted images and symlinks for everything else, so files the game creates
++// stay in the view (and are copied back by `sync_back`).
++#[cfg(target_os = "macos")]
++fn create_macos_launch_view(
++    source_root: &Path,
++    view_root: &Path,
++    encrypted: &[(&String, RawFd)],
++) -> std::io::Result<()> {
++    let decrypted = macos_decrypted_files(encrypted)?;
++    let mut real_directories = HashSet::new();
++    collect_directories(source_root, Path::new(""), &mut real_directories)?;
++    let decrypted_files: HashSet<PathBuf> = decrypted.keys().cloned().collect();
++    populate_launch_view(source_root, view_root, Path::new(""), &real_directories, &decrypted_files)?;
++    for (relative, fd) in &decrypted {
++        write_launch_stub(&view_root.join(relative), *fd, true)?;
++    }
++    hide_app_local_runtime(view_root)?;
++    Ok(())
++}
++
++// Wine loads DLLs from the executable's folder before system32, so a game that
++// ships the Windows GDK runtime would bypass the prefix's Xodus xgameruntime and
++// fail to initialize without Gaming Services. Only the view loses it; the
++// package stays untouched.
++#[cfg(target_os = "macos")]
++fn hide_app_local_runtime(directory: &Path) -> std::io::Result<()> {
++    for item in std::fs::read_dir(directory)? {
++        let item = item?;
++        let file_type = item.file_type()?;
++        if file_type.is_dir() {
++            hide_app_local_runtime(&item.path())?;
++        } else if item.file_name().to_string_lossy().eq_ignore_ascii_case("xgameruntime.dll") {
++            std::fs::remove_file(item.path())?;
++        }
++    }
++    Ok(())
++}
++
++#[cfg(target_os = "macos")]
++fn macos_image_sizes(encrypted: &[(&String, RawFd)]) -> HashSet<u64> {
++    encrypted.iter().filter_map(|(_, fd)| {
++        // Borrow the decrypted image without taking ownership.
++        let image = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(*fd) });
++        image.metadata().ok().map(|metadata| metadata.len())
++    }).collect()
++}
++
++// A renamed or copied decrypted image must never reach the package folder:
++// any PE file with the size of a decrypted image is treated as one.
++#[cfg(target_os = "macos")]
++fn looks_like_decrypted_image(path: &Path, len: u64, image_sizes: &HashSet<u64>) -> bool {
++    use std::io::Read;
++    if !image_sizes.contains(&len) {
++        return false;
++    }
++    let mut head = [0u8; 2];
++    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)).map_or(true, |_| head == *b"MZ")
++}
++
++// Never write through a symlink inside the package: every existing component
++// of the target must be a real file or directory.
++#[cfg(target_os = "macos")]
++fn package_target_is_safe(source_root: &Path, relative: &Path) -> bool {
++    let mut current = source_root.to_path_buf();
++    for component in relative.components() {
++        current.push(component);
++        match std::fs::symlink_metadata(&current) {
++            Ok(metadata) if metadata.file_type().is_symlink() => return false,
++            Ok(_) => {}
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
++            Err(_) => return false,
++        }
++    }
++    true
++}
++
++#[cfg(target_os = "macos")]
++fn sync_back_directory(
++    view_root: &Path,
++    source_root: &Path,
++    relative: &Path,
++    decrypted: &HashSet<PathBuf>,
++    image_sizes: &HashSet<u64>,
++    copied: &mut usize,
++) -> std::io::Result<()> {
++    for item in std::fs::read_dir(view_root.join(relative))? {
++        let item = item?;
++        // .fseventsd, .Trashes, .xodus-owner, ... belong to the volume.
++        if relative.as_os_str().is_empty() && item.file_name().to_string_lossy().starts_with('.') {
++            continue;
++        }
++        let child = relative.join(item.file_name());
++        let file_type = item.file_type()?;
++        if file_type.is_symlink() || decrypted.contains(&child) {
++            continue;
++        }
++        if file_type.is_dir() {
++            sync_back_directory(view_root, source_root, &child, decrypted, image_sizes, copied)?;
++        } else if file_type.is_file() {
++            if looks_like_decrypted_image(&item.path(), item.metadata()?.len(), image_sizes) {
++                log_err!("not keeping {}: it matches a decrypted package image", child.display());
++                continue;
++            }
++            if !package_target_is_safe(source_root, &child) {
++                log_err!("not keeping {}: the game folder has a symlink on that path", child.display());
++                continue;
++            }
++            let target = source_root.join(&child);
++            let result = target.parent().map_or(Ok(()), std::fs::create_dir_all)
++                .and_then(|_| std::fs::copy(item.path(), &target));
++            match result {
++                Ok(_) => *copied += 1,
++                Err(error) => log_err!("could not keep {} written by the game: {error}", child.display()),
++            }
++        }
++    }
++    Ok(())
++}
++
++// Copies regular files the game created or replaced in the launch view back
++// into the package directory before the RAM disk is detached.
++#[cfg(target_os = "macos")]
++fn sync_back(
++    view_root: &Path,
++    source_root: &Path,
++    decrypted: &HashSet<PathBuf>,
++    image_sizes: &HashSet<u64>,
++) -> std::io::Result<usize> {
++    let mut copied = 0;
++    sync_back_directory(view_root, source_root, Path::new(""), decrypted, image_sizes, &mut copied)?;
++    Ok(copied)
++}
++
++#[cfg(target_os = "macos")]
++fn keep_game_files(view_root: &Path, source_root: &Path, decrypted: &HashSet<PathBuf>, image_sizes: &HashSet<u64>) {
++    match sync_back(view_root, source_root, decrypted, image_sizes) {
++        Ok(0) => {}
++        Ok(count) => log_err!("kept {count} files written by the game in its folder"),
++        Err(err) => log_err!("could not keep files written by the game: {err}"),
++    }
++}
++
++// Marks a launch-view RAM disk with the PID of the xodus-cli that owns it.
++#[cfg(target_os = "macos")]
++const LAUNCH_VIEW_OWNER: &str = ".xodus-owner";
++
++#[cfg(target_os = "macos")]
++fn is_stale_owner(contents: &str, alive: impl Fn(i32) -> bool) -> bool {
++    match contents.trim().parse::<i32>() {
++        Ok(pid) if pid > 0 => !alive(pid),
++        _ => false,
++    }
++}
++
++#[cfg(target_os = "macos")]
++fn process_alive(pid: i32) -> bool {
++    !matches!(kill(Pid::from_raw(pid), None::<Signal>), Err(nix::errno::Errno::ESRCH))
++}
++
++#[cfg(target_os = "macos")]
++fn plist_string(dict: &str, key: &str) -> Option<String> {
++    let after_key = &dict[dict.find(&format!("<key>{key}</key>"))? + key.len() + 11..];
++    let value = after_key.trim_start().strip_prefix("<string>")?;
++    let value = &value[..value.find("</string>")?];
++    Some(value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
++        .replace("&apos;", "'").replace("&amp;", "&"))
++}
++
++// (device, mount point) of every mounted entity in `hdiutil info -plist`.
++#[cfg(target_os = "macos")]
++fn attached_mounts(plist: &str) -> Vec<(String, PathBuf)> {
++    plist.split("<dict>").filter_map(|chunk| {
++        let dict = &chunk[..chunk.find("</dict>").unwrap_or(chunk.len())];
++        Some((plist_string(dict, "dev-entry")?, PathBuf::from(plist_string(dict, "mount-point")?)))
++    }).collect()
++}
++
++#[cfg(target_os = "macos")]
++async fn detach_launch_view(mount_point: &Path, device: &str) {
++    match Command::new("/sbin/umount").arg("-f").arg(mount_point).status().await {
++        Ok(status) if status.success() => {}
++        Ok(status) => log_err!("umount {} failed: {status}", mount_point.display()),
++        Err(err) => log_err!("umount {} failed: {err}", mount_point.display()),
++    }
++    match Command::new("/usr/bin/hdiutil").arg("detach").arg("-force").arg(device).status().await {
++        Ok(status) if status.success() => {}
++        Ok(status) => log_err!("hdiutil detach {device} failed: {status}"),
++        Err(err) => log_err!("hdiutil detach {device} failed: {err}"),
++    }
++    let _ = std::fs::remove_dir(mount_point);
++}
++
++// A launch killed by SIGKILL leaves its RAM disk (with decrypted images)
++// attached; detach those whose owner process is gone. Unmarked disks are
++// never touched.
++#[cfg(target_os = "macos")]
++async fn sweep_stale_ram_disks() {
++    let Ok(output) = Command::new("/usr/bin/hdiutil").arg("info").arg("-plist").output().await else {
++        return;
++    };
++    for (device, mount_point) in attached_mounts(&String::from_utf8_lossy(&output.stdout)) {
++        let Ok(owner) = std::fs::read_to_string(mount_point.join(LAUNCH_VIEW_OWNER)) else {
++            continue;
++        };
++        if is_stale_owner(&owner, process_alive) {
++            log_err!("detaching a stale launch view left by process {} at {}", owner.trim(), mount_point.display());
++            detach_launch_view(&mount_point, &device).await;
++        }
++    }
++}
++
++// Room on the RAM disk for the view's directories, symlinks and game writes.
++#[cfg(target_os = "macos")]
++fn macos_view_reserve(source_root: &Path) -> u64 {
++    fn entries(directory: &Path) -> u64 {
++        std::fs::read_dir(directory).map(|items| items.flatten().map(|item| {
++            1 + if item.file_type().is_ok_and(|kind| kind.is_dir()) { entries(&item.path()) } else { 0 }
++        }).sum()).unwrap_or(0)
++    }
++    128 * 1024 * 1024 + entries(source_root) * 8 * 1024
++}
++
+ #[cfg(target_os = "linux")]
+ fn make_temp_file(_folder: &str) -> std::io::Result<std::fs::File> {
+     let fd = memfd_create("xodus", MemfdFlags::CLOEXEC).map_err(std::io::Error::from)?;
+@@ -765,13 +1066,15 @@ fn make_temp_file(folder: &str) -> std::io::Result<std::fs::File> {
+ }
+ 
+ #[cfg(target_os = "macos")]
+-async fn prepare(lfiles: &HashMap<String, SegmentFile>) -> (impl AsyncFnOnce(), String) {
++async fn prepare(lfiles: &HashMap<String, SegmentFile>, view_reserve: u64) -> (impl AsyncFnOnce(), String) {
++    // Each image is held twice: the unlinked decryption buffer and its copy
++    // in the launch view.
+     let disk_size: u64 = lfiles
+         .iter()
+         .filter(|f| f.1.keep_encrypted)
+-        .map(|f| f.1.length + 4 * PAGE_SIZE as u64)
+-        .reduce(|o, s| o + s)
+-        .unwrap();
++        .map(|f| 2 * (f.1.length + 4 * PAGE_SIZE as u64))
++        .sum::<u64>()
++        + view_reserve;
+ 
+     let device_s = String::from_utf8(
+         Command::new("/usr/bin/hdiutil")
+@@ -787,7 +1090,7 @@ async fn prepare(lfiles: &HashMap<String, SegmentFile>) -> (impl AsyncFnOnce(),
+ 
+     let device = device_s.trim();
+ 
+-    let vol = uuid::Uuid::new_v4().to_string();
++    let vol = format!("xodus-{}", uuid::Uuid::new_v4());
+ 
+     let fmt = Command::new("/sbin/newfs_hfs")
+         .arg("-v")
+@@ -798,8 +1101,9 @@ async fn prepare(lfiles: &HashMap<String, SegmentFile>) -> (impl AsyncFnOnce(),
+         .unwrap();
+     assert!(fmt.success());
+ 
+-    let mount_dir_obj = tempdir().unwrap();
+-    let mount_dir = mount_dir_obj.path().to_str().unwrap();
++    // Keep the mount point: dropping a TempDir would walk the mounted volume.
++    let mount_dir_obj = tempdir().unwrap().keep();
++    let mount_dir = mount_dir_obj.to_str().unwrap();
+ 
+     let mnt = Command::new("/sbin/mount")
+         .arg("-t")
+@@ -813,27 +1117,13 @@ async fn prepare(lfiles: &HashMap<String, SegmentFile>) -> (impl AsyncFnOnce(),
+         .await
+         .unwrap();
+     assert!(mnt.success());
+-    let mount_dir_cl = mount_dir.to_string();
++    if let Err(err) = std::fs::write(mount_dir_obj.join(LAUNCH_VIEW_OWNER), std::process::id().to_string()) {
++        log_err!("could not mark the launch view owner: {err}");
++    }
++    let mount_point = mount_dir_obj.clone();
+     let device_cl = device.to_string();
+     (
+-        async move || {
+-            let mnt = Command::new("/sbin/umount")
+-                .arg("-f")
+-                .arg(mount_dir_cl)
+-                .status()
+-                .await
+-                .unwrap();
+-            assert!(mnt.success());
+-
+-            let mnt = Command::new("/usr/bin/hdiutil")
+-                .arg("detach")
+-                .arg("-force")
+-                .arg(&device_cl)
+-                .status()
+-                .await
+-                .unwrap();
+-            assert!(mnt.success());
+-        },
++        async move || detach_launch_view(&mount_point, &device_cl).await,
+         mount_dir.to_owned(),
+     )
+ }
+@@ -872,6 +1162,9 @@ pub async fn run(
+     // never a stale ambient one and never an implicit legacy fallback.
+     provider: Option<&crate::provider::CapturedProvider>,
+ ) -> ExitCode {
++    #[cfg(target_os = "macos")]
++    sweep_stale_ram_disks().await;
++
+     let mut lfiles: HashMap<String, SegmentFile> = HashMap::new();
+ 
+     let out: &Path = Path::new(&source);
+@@ -948,12 +1241,35 @@ pub async fn run(
+ 
+     let mut opened_images = vec![];
+ 
++    // macOS: from here on a stop must still sync back and detach the RAM disk.
++    #[cfg(target_os = "macos")]
++    let interrupt = std::sync::Arc::new(LaunchInterrupt::default());
++    #[cfg(target_os = "macos")]
++    {
++        let handler = interrupt.clone();
++        ctrlc::set_handler(move || {
++            if let Some(pid) = handler.on_signal() {
++                interrupt_wine(pid);
++            }
++        })
++        .expect("failed to install Ctrl+C handler");
++    }
++
++    #[cfg(target_os = "macos")]
++    let (cleanup, mount_dir) = prepare(&lfiles, macos_view_reserve(&out_absolute)).await;
++    #[cfg(not(target_os = "macos"))]
+     let (cleanup, mount_dir) = prepare(&lfiles).await;
+ 
+     for file in &lfiles {
+         if !file.1.keep_encrypted {
+             continue;
+         }
++        #[cfg(target_os = "macos")]
++        if interrupt.stop_requested() {
++            log_err!("launch stopped while preparing the game");
++            cleanup().await;
++            return ExitCode::from(STOPPED_BEFORE_LAUNCH);
++        }
+         let relative = match resolve_package_file(out, file.0) {
+             Ok(relative) => relative,
+             Err(error) => {
+@@ -1006,6 +1322,32 @@ pub async fn run(
+     };
+     let entry_suffix = entry_name.trim_start_matches('\\');
+ 
++    // macOS: the launch view is the RAM disk itself; --materialize-exe and
++    // --materialize-chain are implied because Wine cannot take file maps.
++    #[cfg(target_os = "macos")]
++    let _ = (materialize_exe, materialize_chain, entry_fd);
++    #[cfg(target_os = "macos")]
++    let view_root = std::fs::canonicalize(&mount_dir).unwrap_or_else(|_| PathBuf::from(&mount_dir));
++    #[cfg(target_os = "macos")]
++    let (stub_path, decrypted, image_sizes) = match create_macos_launch_view(&out_absolute, &view_root, &fds)
++        .and_then(|_| Ok((view_root.join(checked_relative_path(entry_suffix)?), macos_decrypted_files(&fds)?)))
++    {
++        Ok((entry, decrypted)) => {
++            eprintln!(
++                "created a RAM disk launch view with {} decrypted images at {}",
++                decrypted.len(),
++                view_root.display()
++            );
++            (entry, decrypted.into_keys().collect::<HashSet<PathBuf>>(), macos_image_sizes(&fds))
++        }
++        Err(err) => {
++            eprintln!("failed to create the macOS launch view: {}", err);
++            cleanup().await;
++            return ExitCode::FAILURE;
++        }
++    };
++
++    #[cfg(not(target_os = "macos"))]
+     let (launch_mirror, stub_path, mirror_nt_prefix) = if materialize_chain {
+         match create_launch_chain_mirror(&out_absolute, entry_suffix, &fds) {
+             Ok((mirror, path, count, bytes)) => {
+@@ -1045,11 +1387,13 @@ pub async fn run(
+         )
+     };
+ 
++    #[cfg(not(target_os = "macos"))]
+     let (env_value, exe_env_value) = launch_file_maps(
+         &fds, &out_absolute, mirror_nt_prefix.as_deref(), entry_name, entry_fd,
+         &stub_path, materialize_chain,
+     );
+ 
++    #[cfg(not(target_os = "macos"))]
+     let image_len = if materialize_chain {
+         0
+     } else {
+@@ -1066,6 +1410,7 @@ pub async fn run(
+             }
+         }
+     };
++    #[cfg(not(target_os = "macos"))]
+     if materialize_exe && !materialize_chain {
+         eprintln!(
+             "created a temporary offline view with {} decrypted bytes at {}",
+@@ -1077,11 +1422,22 @@ pub async fn run(
+     let mount_workspace = DlcMountWorkspace::new(&out_absolute)
+         .inspect_err(|error| eprintln!("could not prepare downloadable content workspace: {error}"))
+         .ok();
++    #[cfg(not(target_os = "macos"))]
+     let mut command = Command::new(wine);
++    #[cfg(not(target_os = "macos"))]
+     command
+         .arg(&stub_path)
+         .env("WINE_DLL_FILE_MAP", env_value)
+         .env("WINE_EXE_FILE_MAP", exe_env_value);
++    // current_dir moves into the view, so resolve a relative wine path first.
++    #[cfg(target_os = "macos")]
++    let mut command = Command::new(std::fs::canonicalize(&wine).unwrap_or_else(|_| PathBuf::from(&wine)));
++    #[cfg(target_os = "macos")]
++    command.arg(format!("Z:{}", stub_path.to_string_lossy().replace('/', "\\")));
++    #[cfg(target_os = "macos")]
++    if let Some(directory) = stub_path.parent() {
++        command.current_dir(directory);
++    }
+     command.env_remove(MOUNT_WORKSPACE_ENV);
+     #[cfg(target_os = "linux")]
+     command.env_remove(crate::dlc_view_launch::PORT_ENV).env_remove(crate::dlc_view_launch::KEY_ENV);
+@@ -1103,6 +1459,7 @@ pub async fn run(
+         None => crate::provider::CapturedProvider::clear_from(command.as_std_mut()),
+     }
+     let inherit_views = (|| -> std::io::Result<()> {
++        #[cfg(not(target_os = "macos"))]
+         if let Some(view) = &launch_mirror { view.inherit_into(command.as_std_mut())?; }
+         if let Some(workspace) = &mount_workspace { workspace.configure(&mut command)?; }
+         Ok(())
+@@ -1110,8 +1467,10 @@ pub async fn run(
+     if let Err(error) = inherit_views {
+         eprintln!("could not attach launch workspace to Wine: {error}");
+         drop(command);
++        #[cfg(not(target_os = "macos"))]
+         let _ = std::fs::remove_file(&stub_path);
+         drop(mount_workspace);
++        #[cfg(not(target_os = "macos"))]
+         drop(launch_mirror);
+         cleanup().await;
+         return ExitCode::FAILURE;
+@@ -1144,6 +1503,14 @@ pub async fn run(
+         }
+     }
+ 
++    #[cfg(target_os = "macos")]
++    if interrupt.stop_requested() {
++        log_err!("launch stopped before the game started");
++        keep_game_files(&view_root, &out_absolute, &decrypted, &image_sizes);
++        cleanup().await;
++        return ExitCode::from(STOPPED_BEFORE_LAUNCH);
++    }
++
+     #[cfg(target_os = "linux")]
+     let dlc_view_host = if let Some(view) = mount_workspace.as_ref().and_then(|ws| ws.view.as_ref()) {
+         crate::dlc_view_launch::DlcViewHost::start(view.path(), |command| view.inherit_into(command)).await
+@@ -1158,11 +1525,15 @@ pub async fn run(
+         Ok(child) => child,
+         Err(err) => {
+             eprintln!("failed to start Wine: {}", err);
++            #[cfg(not(target_os = "macos"))]
+             let _ = std::fs::remove_file(&stub_path);
+             #[cfg(target_os = "linux")]
+             if let Some(host) = dlc_view_host { host.stop().await; }
+             drop(mount_workspace);
++            #[cfg(not(target_os = "macos"))]
+             drop(launch_mirror);
++            #[cfg(target_os = "macos")]
++            keep_game_files(&view_root, &out_absolute, &decrypted, &image_sizes);
+             cleanup().await;
+             return ExitCode::FAILURE;
+         }
+@@ -1170,20 +1541,30 @@ pub async fn run(
+ 
+     let pid = wn.id().unwrap();
+ 
++    #[cfg(not(target_os = "macos"))]
+     ctrlc::set_handler(move || {
+         if pid > 0 {
+             let _ = kill(Pid::from_raw(pid as i32), Signal::SIGINT);
+         }
+     })
+     .expect("failed to install Ctrl+C handler");
++    // A stop that raced the spawn never saw the pid: forward it now.
++    #[cfg(target_os = "macos")]
++    if interrupt.wine_started(pid) {
++        interrupt_wine(pid);
++    }
+ 
+     let status = wn.wait().await.unwrap();
+ 
++    #[cfg(not(target_os = "macos"))]
+     let _ = std::fs::remove_file(&stub_path);
+     #[cfg(target_os = "linux")]
+     if let Some(host) = dlc_view_host { host.stop().await; }
+     drop(mount_workspace);
++    #[cfg(not(target_os = "macos"))]
+     drop(launch_mirror);
++    #[cfg(target_os = "macos")]
++    keep_game_files(&view_root, &out_absolute, &decrypted, &image_sizes);
+     cleanup().await;
+ 
+     ExitCode::from(wine_exit_code(status))
+@@ -2045,6 +2426,8 @@ mod tests {
+         assert_eq!(std::fs::read(nested.join("WITCHER3.EXE")).unwrap(), b"encrypted source fixture");
+     }
+ 
++    // Needs two files whose names differ only in case, which APFS cannot hold.
++    #[cfg(not(target_os = "macos"))]
+     #[test]
+     fn case_resolver_prefers_exact_paths_and_rejects_ambiguity_or_root_escape() {
+         let root = tempfile::tempdir().unwrap();
+@@ -2068,4 +2451,240 @@ mod tests {
+         // offline play turned off): the runtime neither uses nor keeps it.
+         assert_eq!(offline_identity_mode(false, false), None);
+     }
++
++    #[cfg(target_os = "macos")]
++    struct MacosFixture {
++        _root: tempfile::TempDir,
++        source: PathBuf,
++        view: PathBuf,
++        _images: Vec<std::fs::File>,
++        names: Vec<String>,
++    }
++
++    // source: Game.exe (encrypted), GameAssembly.dll (encrypted), Data/a.bin (plain)
++    #[cfg(target_os = "macos")]
++    fn macos_fixture() -> MacosFixture {
++        let root = tempfile::tempdir().unwrap();
++        let source = root.path().join("game");
++        let view = root.path().join("view");
++        std::fs::create_dir_all(source.join("Data")).unwrap();
++        std::fs::create_dir(&view).unwrap();
++        std::fs::write(source.join("Game.exe"), b"encrypted exe").unwrap();
++        std::fs::write(source.join("GameAssembly.dll"), b"encrypted dll").unwrap();
++        std::fs::write(source.join("Data/a.bin"), b"plain data").unwrap();
++        let mut images = vec![];
++        for _ in 0..2 {
++            let mut image = tempfile::tempfile().unwrap();
++            image.write_all(&fake_pe()).unwrap();
++            images.push(image);
++        }
++        MacosFixture {
++            _root: root,
++            source,
++            view,
++            _images: images,
++            names: vec![String::from("Game.exe"), String::from("GameAssembly.dll")],
++        }
++    }
++
++    #[cfg(target_os = "macos")]
++    impl MacosFixture {
++        fn fds(&self) -> Vec<(&String, RawFd)> {
++            self.names.iter().zip(&self._images).map(|(name, image)| (name, image.as_raw_fd())).collect()
++        }
++
++        fn image_sizes(&self) -> HashSet<u64> {
++            macos_image_sizes(&self.fds())
++        }
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn macos_launch_view_materializes_exes_and_dlls() {
++        let fixture = macos_fixture();
++        let view = &fixture.view;
++        create_macos_launch_view(&fixture.source, view, &fixture.fds()).unwrap();
++        assert!(!view.join("Game.exe").symlink_metadata().unwrap().is_symlink());
++        assert!(!view.join("GameAssembly.dll").symlink_metadata().unwrap().is_symlink());
++        assert!(view.join("Data/a.bin").symlink_metadata().unwrap().is_symlink());
++        assert_eq!(std::fs::read(view.join("Game.exe")).unwrap(), fake_pe());
++        assert_eq!(std::fs::read(view.join("GameAssembly.dll")).unwrap(), fake_pe());
++        assert_eq!(std::fs::read(view.join("Data/a.bin")).unwrap(), b"plain data");
++        assert_eq!(std::fs::read(fixture.source.join("Game.exe")).unwrap(), b"encrypted exe");
++        assert_eq!(std::fs::read(fixture.source.join("GameAssembly.dll")).unwrap(), b"encrypted dll");
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn macos_launch_view_hides_app_local_xgameruntime() {
++        let fixture = macos_fixture();
++        let view = &fixture.view;
++        std::fs::create_dir_all(fixture.source.join("Bin")).unwrap();
++        std::fs::write(fixture.source.join("Bin/XGameRuntime.dll"), b"windows runtime").unwrap();
++        std::fs::write(fixture.source.join("Bin/other.dll"), b"other").unwrap();
++        create_macos_launch_view(&fixture.source, view, &fixture.fds()).unwrap();
++        assert!(view.join("Bin/XGameRuntime.dll").symlink_metadata().is_err());
++        assert!(view.join("Bin/other.dll").symlink_metadata().unwrap().is_symlink());
++        assert_eq!(std::fs::read(fixture.source.join("Bin/XGameRuntime.dll")).unwrap(), b"windows runtime");
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn macos_launch_view_rejects_images_outside_the_package() {
++        let fixture = macos_fixture();
++        let outside = String::from("..\\Game.exe");
++        let image = tempfile::tempfile().unwrap();
++        let fds = [(&outside, image.as_raw_fd())];
++        assert!(create_macos_launch_view(&fixture.source, &fixture.view, &fds).is_err());
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn macos_sync_back_copies_only_new_regular_files() {
++        let fixture = macos_fixture();
++        let (view, source) = (&fixture.view, &fixture.source);
++        create_macos_launch_view(source, view, &fixture.fds()).unwrap();
++        let decrypted: HashSet<PathBuf> = ["Game.exe", "GameAssembly.dll"].iter().map(PathBuf::from).collect();
++        std::fs::create_dir_all(view.join("Saved/Config")).unwrap();
++        std::fs::write(view.join("Saved/Config/Engine.ini"), b"[Core]").unwrap();
++        // Volume bookkeeping at the RAM disk root is never copied back.
++        std::fs::create_dir(view.join(".fseventsd")).unwrap();
++        std::fs::write(view.join(".fseventsd/log"), b"x").unwrap();
++        assert_eq!(sync_back(view, source, &decrypted, &fixture.image_sizes()).unwrap(), 1);
++        assert!(source.join("Saved/Config/Engine.ini").is_file());
++        assert_eq!(std::fs::read(source.join("Saved/Config/Engine.ini")).unwrap(), b"[Core]");
++        assert_eq!(std::fs::read(source.join("Game.exe")).unwrap(), b"encrypted exe");
++        assert_eq!(std::fs::read(source.join("GameAssembly.dll")).unwrap(), b"encrypted dll");
++        assert_eq!(std::fs::read(source.join("Data/a.bin")).unwrap(), b"plain data");
++        assert!(!source.join(".fseventsd").exists());
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn macos_sync_back_keeps_files_the_game_replaced() {
++        let fixture = macos_fixture();
++        let (view, source) = (&fixture.view, &fixture.source);
++        create_macos_launch_view(source, view, &fixture.fds()).unwrap();
++        let decrypted: HashSet<PathBuf> = ["Game.exe", "GameAssembly.dll"].iter().map(PathBuf::from).collect();
++        // An atomic save replaces the symlink with a regular file.
++        std::fs::remove_file(view.join("Data/a.bin")).unwrap();
++        std::fs::write(view.join("Data/a.bin"), b"saved by game").unwrap();
++        assert_eq!(sync_back(view, source, &decrypted, &fixture.image_sizes()).unwrap(), 1);
++        assert_eq!(std::fs::read(source.join("Data/a.bin")).unwrap(), b"saved by game");
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn macos_sync_back_never_keeps_copies_of_decrypted_images() {
++        let fixture = macos_fixture();
++        let (view, source) = (&fixture.view, &fixture.source);
++        create_macos_launch_view(source, view, &fixture.fds()).unwrap();
++        let decrypted: HashSet<PathBuf> = ["Game.exe", "GameAssembly.dll"].iter().map(PathBuf::from).collect();
++        std::fs::rename(view.join("Game.exe"), view.join("Game.exe.bak")).unwrap();
++        std::fs::create_dir(view.join("Backup")).unwrap();
++        std::fs::copy(view.join("GameAssembly.dll"), view.join("Backup/GameAssembly.dll")).unwrap();
++        std::fs::write(view.join("Saved.ini"), b"[Core]").unwrap();
++        assert_eq!(sync_back(view, source, &decrypted, &fixture.image_sizes()).unwrap(), 1);
++        assert!(!source.join("Game.exe.bak").exists());
++        assert!(!source.join("Backup/GameAssembly.dll").exists());
++        assert!(source.join("Saved.ini").is_file());
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn macos_sync_back_refuses_symlinked_targets_in_the_package() {
++        let fixture = macos_fixture();
++        let (view, source) = (&fixture.view, &fixture.source);
++        let outside = tempfile::tempdir().unwrap();
++        std::fs::write(outside.path().join("victim.ini"), b"outside").unwrap();
++        symlink(outside.path(), source.join("Saved")).unwrap();
++        symlink(outside.path().join("victim.ini"), source.join("Data/user.ini")).unwrap();
++        std::fs::create_dir_all(view.join("Saved")).unwrap();
++        std::fs::write(view.join("Saved/new.ini"), b"game").unwrap();
++        std::fs::create_dir(view.join("Data")).unwrap();
++        std::fs::write(view.join("Data/user.ini"), b"game").unwrap();
++        assert_eq!(sync_back(view, source, &HashSet::new(), &HashSet::new()).unwrap(), 0);
++        assert!(!outside.path().join("new.ini").exists());
++        assert_eq!(std::fs::read(outside.path().join("victim.ini")).unwrap(), b"outside");
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn macos_stale_owner_requires_a_dead_numeric_pid() {
++        assert!(is_stale_owner("4242\n", |_| false));
++        assert!(!is_stale_owner("4242", |pid| pid == 4242));
++        assert!(!is_stale_owner("", |_| false));
++        assert!(!is_stale_owner("not a pid", |_| false));
++        assert!(!is_stale_owner("0", |_| false));
++        assert!(!is_stale_owner("-1", |_| false));
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn macos_attached_mounts_reads_hdiutil_plist() {
++        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
++<plist version="1.0">
++<dict>
++	<key>images</key>
++	<array>
++		<dict>
++			<key>image-path</key>
++			<string>ram://1024</string>
++			<key>system-entities</key>
++			<array>
++				<dict>
++					<key>content-hint</key>
++					<string></string>
++					<key>dev-entry</key>
++					<string>/dev/disk7</string>
++					<key>mount-point</key>
++					<string>/private/var/folders/x/T/.tmpA&amp;B</string>
++				</dict>
++				<dict>
++					<key>dev-entry</key>
++					<string>/dev/disk8</string>
++				</dict>
++			</array>
++		</dict>
++	</array>
++</dict>
++</plist>"#;
++        assert_eq!(attached_mounts(plist), vec![(
++            String::from("/dev/disk7"),
++            PathBuf::from("/private/var/folders/x/T/.tmpA&B"),
++        )]);
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn macos_termination_signals_reach_the_cleanup_handler() {
++        let _ = ctrlc::try_set_handler(|| {});
++        for signal in [nix::libc::SIGTERM, nix::libc::SIGHUP, nix::libc::SIGINT] {
++            let mut current: nix::libc::sigaction = unsafe { std::mem::zeroed() };
++            assert_eq!(unsafe { nix::libc::sigaction(signal, std::ptr::null(), &mut current) }, 0);
++            assert_ne!(current.sa_sigaction, nix::libc::SIG_DFL, "signal {signal} is not handled");
++        }
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn macos_stop_before_wine_starts_is_remembered_and_honoured_at_spawn() {
++        let interrupt = LaunchInterrupt::default();
++        assert!(!interrupt.stop_requested());
++        // A stop while decrypting: nothing to forward yet, but the request sticks.
++        assert_eq!(interrupt.on_signal(), None);
++        assert!(interrupt.stop_requested());
++        // Wine registered after the request: the caller must stop it at once.
++        assert!(interrupt.wine_started(4242));
++        assert_eq!(interrupt.on_signal(), Some(4242));
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn macos_stop_while_wine_runs_is_forwarded_to_wine() {
++        let interrupt = LaunchInterrupt::default();
++        assert!(!interrupt.wine_started(77));
++        assert_eq!(interrupt.on_signal(), Some(77));
++        assert!(interrupt.stop_requested());
++    }
+ }
+diff --git a/crates/xodus-cli/src/commands/streaming.rs b/crates/xodus-cli/src/commands/streaming.rs
+index 8983e6b..495ccfb 100644
+--- a/crates/xodus-cli/src/commands/streaming.rs
++++ b/crates/xodus-cli/src/commands/streaming.rs
+@@ -74,11 +74,11 @@ enum ProgressEvent {
+     Paused { paused: bool },
+     Completed { success: bool },
+     Traffic { network: u64, reused: u64 },
+-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+     Msixvc2Plan { total: u64, logical: u64 },
+-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+     Msixvc2Received(u64),
+-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+     Msixvc2Writing,
+ }
+ 
+@@ -104,7 +104,7 @@ pub(crate) async fn run_with_new_install(
+     control_stdin: bool, selected_content_id: Option<String>, fresh_msixvc2: bool,
+ ) -> ExitCode {
+     if fresh_msixvc2 && (destination != "." || selected_content_id.is_none() || !progress_json
+-        || !cfg!(all(target_os = "linux", feature = "msixvc2-stage"))) {
++        || !cfg!(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))) {
+         eprintln!("MSIXVC2 requires a new Store base installation in a private reservation.");
+         return ExitCode::FAILURE;
+     }
+@@ -315,7 +315,7 @@ where
+                     total_progess.set_message(name);
+                 }
+                 ProgressEvent::Paused { .. } | ProgressEvent::Traffic { .. } => {}
+-                #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++                #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+                 ProgressEvent::Msixvc2Plan { .. } | ProgressEvent::Msixvc2Received(_) | ProgressEvent::Msixvc2Writing => {}
+                 ProgressEvent::Completed { .. } => break,
+             }
+@@ -378,7 +378,7 @@ where
+     let reader = match crate::msixvc2_metadata::inspect_input(reader, l, timing).await {
+         Ok(crate::msixvc2_metadata::Input::Legacy(reader)) => reader,
+         Ok(crate::msixvc2_metadata::Input::Msixvc2 { metadata: descriptor, snapshot: _snapshot }) => {
+-            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++            #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+             if let Some((store, content)) = _fresh_selection {
+                 use crate::msixvc2_install::TransferEvent;
+                 return match crate::msixvc2_install::stage_store(&_snapshot, &store, content, tokens, async |event| {
+diff --git a/crates/xodus-cli/src/commands/streaming_preflight_tests.rs b/crates/xodus-cli/src/commands/streaming_preflight_tests.rs
+index cd162b7..b00ce12 100644
+--- a/crates/xodus-cli/src/commands/streaming_preflight_tests.rs
++++ b/crates/xodus-cli/src/commands/streaming_preflight_tests.rs
+@@ -212,6 +212,8 @@ fn streaming_ntfs_empty_files_preserve_legacy_checkpoint_and_resume_bytes() {
+     let names = [r"tiles\pc\local.json".to_owned(), "BODY.BIN".to_owned()];
+     empty_files::materialize(folder.directory(), &segments, &names).unwrap();
+     assert_eq!(fs::metadata(path.join("tiles/pc/local.json")).unwrap().len(), 0);
++    // On a case-insensitive disk both names are the same file.
++    #[cfg(not(target_os = "macos"))]
+     assert!(!path.join("BODY.BIN").exists());
+     assert_eq!(fs::read(path.join("body.bin")).unwrap(), body);
+     assert_eq!(fs::read(&journal_path).unwrap(), old_journal);
+diff --git a/crates/xodus-cli/src/commands/streaming_progress.rs b/crates/xodus-cli/src/commands/streaming_progress.rs
+index 67df4ec..a2b2ca7 100644
+--- a/crates/xodus-cli/src/commands/streaming_progress.rs
++++ b/crates/xodus-cli/src/commands/streaming_progress.rs
+@@ -138,7 +138,7 @@ impl State {
+                 };
+                 return true;
+             }
+-            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++            #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+             ProgressEvent::Msixvc2Plan { total, logical } => {
+                 self.phase = "downloading";
+                 self.total = Some(total);
+@@ -147,12 +147,12 @@ impl State {
+                 self.msixvc2_logical_bytes = Some(logical);
+                 return true;
+             }
+-            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++            #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+             ProgressEvent::Msixvc2Received(bytes) => {
+                 self.completed = self.completed.saturating_add(bytes).min(self.total.unwrap_or(0));
+                 self.traffic = Some((self.completed, 0));
+             }
+-            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++            #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+             ProgressEvent::Msixvc2Writing => {
+                 self.phase = "finalizing";
+                 return true;
+@@ -235,7 +235,7 @@ fn emit(state: &State, sequence: u64, rate: u64) {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+     #[test]
+     fn msixvc2_progress_has_only_verified_payload_totals_and_no_launch_or_pause() {
+         let mut state = State::default();
+diff --git a/crates/xodus-cli/src/commands/streaming_resume.rs b/crates/xodus-cli/src/commands/streaming_resume.rs
+index 199abc1..0124439 100644
+--- a/crates/xodus-cli/src/commands/streaming_resume.rs
++++ b/crates/xodus-cli/src/commands/streaming_resume.rs
+@@ -777,6 +777,8 @@ mod tests {
+         }
+     }
+ 
++    // The path is longer than PATH_MAX on macOS (1024).
++    #[cfg(not(target_os = "macos"))]
+     #[test]
+     fn streaming_resume_keeps_legacy_paths_with_long_json_encodings() {
+         let root = tempfile::tempdir().unwrap();
+diff --git a/crates/xodus-cli/src/main.rs b/crates/xodus-cli/src/main.rs
+index a6fb9b4..16d900f 100644
+--- a/crates/xodus-cli/src/main.rs
++++ b/crates/xodus-cli/src/main.rs
+@@ -12,21 +12,22 @@ mod dlc_view_launch;
+ mod license;
+ mod license_cache;
+ mod installation_state;
+-#[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+ mod msixvc2_install;
+ mod msixvc2_metadata;
+ mod package;
+ mod package_plan;
+ mod provider;
++mod role;
+ #[cfg(feature = "native-webview")]
+ mod webview;
+ #[cfg(not(feature = "native-webview"))]
+ #[path = "webview_stdio.rs"]
+ mod webview;
+ 
+-#[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+ const STREAMING_HELP: &str = "Nexus capabilities: update-recovery-v1\nNexus capabilities: msixvc2-fresh-v1";
+-#[cfg(not(all(target_os = "linux", feature = "msixvc2-stage")))]
++#[cfg(not(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage")))]
+ const STREAMING_HELP: &str = "Nexus capabilities: update-recovery-v1";
+ 
+ #[derive(Subcommand)]
+@@ -61,7 +62,7 @@ enum SubCommand {
+     },
+     #[command(about = "Inspect a local MSIXVC2 descriptor without signing in or extracting files")]
+     InspectMsixvc2 { path: std::path::PathBuf },
+-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+     #[command(name = "stage-msixvc2", about = "Verify and install MSIXVC2 into a new isolated directory without enabling launch")]
+     StageMsixvc2(msixvc2_install::Options),
+     #[command(about = "Download msixvc or xsp files fo given game")]
+@@ -220,7 +221,7 @@ enum SubCommand {
+         destination: String,
+         #[arg(long, help = "Content ID explicitly selected from resolve-package for this Store product")]
+         selected_content_id: Option<String>,
+-        #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++        #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+         #[arg(long, requires_all = ["selected_content_id", "progress_json"], help = "Allow MSIXVC2 only for a newly reserved private Store base installation")]
+         fresh_msixvc2: bool,
+         #[arg(
+@@ -362,9 +363,19 @@ fn portable_profile_base() -> std::path::PathBuf {
+ fn main() -> ExitCode {
+     #[cfg(target_os = "linux")]
+     if let Some(code) = dlc_view_launch::dispatch() { return code; }
++    // Same binary as xodus-service on macOS; see role.rs.
++    if role::is_service(std::env::current_exe().ok().as_deref()) {
++        return serve();
++    }
+     run_main()
+ }
+ 
++#[tokio::main]
++async fn serve() -> ExitCode {
++    xodus_service::serve().await;
++    ExitCode::SUCCESS
++}
++
+ fn http_client() -> Option<reqwest::Client> {
+     reqwest::ClientBuilder::new()
+         .user_agent(format!("xodus-cli/{}", env!("CARGO_PKG_VERSION")))
+@@ -491,7 +502,7 @@ async fn run_main() -> ExitCode {
+         },
+         None => None,
+     };
+-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+     if let Some(SubCommand::Streaming { fresh_msixvc2: true, destination, source, .. }) = &args.command {
+         if portable.is_none() {
+             eprintln!("MSIXVC2 staging requires an explicitly selected portable Store profile.");
+@@ -597,7 +608,7 @@ async fn run_main() -> ExitCode {
+         ).await;
+     }
+ 
+-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+     if let Some(SubCommand::StageMsixvc2(options)) = &args.command {
+         let Some((selection, captured)) = &portable else {
+             eprintln!("Select an already signed-in portable Store account with --credential-store portable --profile <id>.");
+@@ -732,7 +743,7 @@ async fn run_main() -> ExitCode {
+         #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
+         SubCommand::KeyringCreate { .. } => unreachable!(),
+         SubCommand::ResolvePackage { .. } | SubCommand::InspectMsixvc2 { .. } => unreachable!(),
+-        #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++        #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+         SubCommand::StageMsixvc2(_) => unreachable!(),
+         SubCommand::Download {
+             product,
+@@ -797,7 +808,7 @@ async fn run_main() -> ExitCode {
+             source,
+             destination,
+             selected_content_id,
+-            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
++            #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
+             fresh_msixvc2,
+             progress_json,
+             control_stdin,
+@@ -807,7 +818,7 @@ async fn run_main() -> ExitCode {
+             parallel,
+         } => {
+             msixvc::bandwidth::set_limit_kib(download_limit_kib);
+-            #[cfg(not(all(target_os = "linux", feature = "msixvc2-stage")))]
++            #[cfg(not(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage")))]
+             let fresh_msixvc2 = false;
+             commands::streaming::run_with_new_install(
+                 &client,
+diff --git a/crates/xodus-cli/src/msixvc2_install.rs b/crates/xodus-cli/src/msixvc2_install.rs
+index 5defbd3..60ed4a6 100644
+--- a/crates/xodus-cli/src/msixvc2_install.rs
++++ b/crates/xodus-cli/src/msixvc2_install.rs
+@@ -13,7 +13,7 @@ use msixvc::msixvc2::{
+     opc::RevocationLists,
+     stage::{PreparedStage, StageResult},
+ };
+-use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
++use rustix::fs::{self, AtFlags, Mode, OFlags};
+ use uuid::Uuid;
+ use xodus::tokens::{AccountRole, TokenManager};
+ use zeroize::Zeroizing;
+@@ -345,13 +345,7 @@ fn stage_parent(path: &Path, name: &str) -> io::Result<File> {
+     {
+         return Err(io::ErrorKind::InvalidInput.into());
+     }
+-    let fd = fs::openat2(
+-        fs::CWD,
+-        path,
+-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+-        Mode::empty(),
+-        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+-    )?;
++    let fd = open_without_links(path)?;
+     let st = fs::fstat(&fd)?;
+     if st.st_uid != rustix::process::geteuid().as_raw() || st.st_mode & 0o022 != 0 {
+         return Err(io::ErrorKind::PermissionDenied.into());
+@@ -363,13 +357,56 @@ fn stage_parent(path: &Path, name: &str) -> io::Result<File> {
+     }
+ }
+ 
+-fn anonymous_cache(parent: &File) -> io::Result<File> {
++/// Open a directory, refusing a symlink in any part of the path.
++#[cfg(target_os = "linux")]
++fn open_without_links(path: &Path) -> rustix::io::Result<rustix::fd::OwnedFd> {
++    use rustix::fs::ResolveFlags;
++    fs::openat2(
++        fs::CWD,
++        path,
++        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
++        Mode::empty(),
++        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
++    )
++}
++
++#[cfg(target_os = "macos")]
++fn open_without_links(path: &Path) -> rustix::io::Result<rustix::fd::OwnedFd> {
++    let no_links = OFlags::from_bits_retain(nix::libc::O_NOFOLLOW_ANY as _);
++    fs::open(
++        path,
++        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | no_links,
++        Mode::empty(),
++    )
++}
++
++/// macOS has no O_TMPFILE: create a private file under a random name and take
++/// the name away at once, which leaves the same nameless file.
++#[cfg(target_os = "macos")]
++fn open_unnamed(parent: &File) -> rustix::io::Result<rustix::fd::OwnedFd> {
++    let name = format!(".nexus-cache-{}", Uuid::new_v4());
+     let fd = fs::openat(
++        parent,
++        name.as_str(),
++        OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
++        Mode::RUSR | Mode::WUSR,
++    )?;
++    fs::unlinkat(parent, name.as_str(), AtFlags::empty())?;
++    Ok(fd)
++}
++
++#[cfg(target_os = "linux")]
++fn open_unnamed(parent: &File) -> rustix::io::Result<rustix::fd::OwnedFd> {
++    fs::openat(
+         parent,
+         ".",
+         OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC | OFlags::EXCL,
+         Mode::RUSR | Mode::WUSR,
+-    )?;
++    )
++}
++
++fn anonymous_cache(parent: &File) -> io::Result<File> {
++    let fd = open_unnamed(parent)?;
+     let st = fs::fstat(&fd)?;
+     if fs::FileType::from_raw_mode(st.st_mode) != fs::FileType::RegularFile
+         || st.st_nlink != 0
+diff --git a/crates/xodus-cli/src/role.rs b/crates/xodus-cli/src/role.rs
+new file mode 100644
+index 0000000..d2adffa
+--- /dev/null
++++ b/crates/xodus-cli/src/role.rs
+@@ -0,0 +1,27 @@
++//! One binary, two roles. The shipping macOS bundle copies `xodus-cli` to
++//! `xodus-service` byte for byte, so both share one code hash and one
++//! Keychain grant; the role comes from the executable's file name.
++
++use std::path::Path;
++
++/// True when this executable should run as the Xodus service.
++pub fn is_service(executable: Option<&Path>) -> bool {
++    executable
++        .and_then(Path::file_name)
++        .and_then(|name| name.to_str())
++        .is_some_and(|name| name == "xodus-service")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn role_follows_the_executable_file_name_only() {
++        assert!(is_service(Some(Path::new("/Applications/MACxus.app/Contents/Resources/backend/xodus-service"))));
++        assert!(!is_service(Some(Path::new("/Applications/MACxus.app/Contents/Resources/backend/xodus-cli"))));
++        assert!(!is_service(Some(Path::new("/tmp/xodus-service-old"))));
++        assert!(!is_service(Some(Path::new("/tmp/xodus-service/xodus-cli"))));
++        assert!(!is_service(None));
++    }
++}
+diff --git a/crates/xodus-service/src/connection/peer.rs b/crates/xodus-service/src/connection/peer.rs
+index f29ac86..43bc16c 100644
+--- a/crates/xodus-service/src/connection/peer.rs
++++ b/crates/xodus-service/src/connection/peer.rs
+@@ -8,6 +8,8 @@ use tokio_util::sync::CancellationToken;
+ // A separate safe duplicate avoids borrowing the stream while its request owns
+ // &mut UnixStream. It never reads, writes or changes flags, and dies with route.
+ pub(super) struct PeerMonitor {
++    // macOS reports a half-close as a hang-up, so only Linux polls this.
++    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+     fd: Option<OwnedFd>,
+     #[cfg(test)]
+     polls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+diff --git a/crates/xodus-service/src/lib.rs b/crates/xodus-service/src/lib.rs
+new file mode 100644
+index 0000000..e8be227
+--- /dev/null
++++ b/crates/xodus-service/src/lib.rs
+@@ -0,0 +1,119 @@
++//! xodus-service as a library, so `xodus-cli` can host it in the same
++//! binary. macOS ties Keychain grants to the binary's code hash; two binaries
++//! writing the same item prompt each other forever. One binary, one grant.
++
++use std::fs::Permissions;
++use std::os::unix::fs::PermissionsExt;
++use std::sync::Arc;
++
++use tokio::net::UnixListener;
++use tokio_util::sync::CancellationToken;
++use tracing_subscriber::Layer;
++use tracing_subscriber::layer::SubscriberExt;
++use tracing_subscriber::util::SubscriberInitExt;
++use xodus::tokens::TokenManager;
++
++mod connection;
++mod account_metadata;
++mod simple_context;
++mod store_license;
++mod store_updates;
++mod store_user_id;
++mod utils;
++mod provider;
++
++const XML_MAGIC: u32 = 0x58445358;
++const PROTO_MAGIC: u32 = 0x58445350;
++
++/// Run the Xodus service until Ctrl-C. Exits the process on credential
++/// failures, as the standalone binary always did.
++pub async fn serve() {
++    let filter = tracing_subscriber::EnvFilter::from_env("XODUS_LOG");
++    let registry =
++        tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_filter(filter));
++
++    #[cfg(feature = "tokio_console")]
++    {
++        use tracing::level_filters::LevelFilter;
++        use tracing_subscriber::filter::Targets;
++
++        let console_filter = Targets::new()
++            .with_target("tokio", LevelFilter::TRACE)
++            .with_target("runtime", LevelFilter::TRACE);
++        let console_layer = console_subscriber::spawn().with_filter(console_filter);
++        registry.with(console_layer).init();
++    }
++    #[cfg(not(feature = "tokio_console"))]
++    {
++        registry.init();
++    }
++
++    // Explicit provider selection, captured BEFORE any global keychain init. The
++    // service takes no CLI arguments: its parent passes the captured selection
++    // through these inherited variables, so a portable selection never touches the
++    // system wallet and a rejected selection never falls back to it.
++    let tokens = match provider::compose_from_environment() {
++        Ok(provider::Composition::Portable { tokens, .. }) => Arc::new(tokens),
++        Ok(provider::Composition::LegacyKeychain) => {
++            if let Err(error) = xodus::secrets::init_secrets() {
++                xodus::tokens::store::TokenStoreError::from(error).report();
++                std::process::exit(1);
++            }
++            Arc::new(TokenManager::with_keychain_and_memory())
++        }
++        Err(error) => {
++            // No fallback: report the stable code and exit.
++            eprintln!("NEXUS_CREDENTIAL_ERROR_V1 {}", error);
++            std::process::exit(1);
++        }
++    };
++    if let Err(error) =
++        xodus::tokens::device::ensure_device_credentials(&reqwest::Client::new(), &tokens).await
++    {
++        error.report();
++        std::process::exit(1);
++    }
++    let xodus::models::secrets::Token::Legacy(device_token) = (match tokens.get_device_sts_token() {
++        Ok(token) => token,
++        Err(error) => {
++            error.report();
++            std::process::exit(1);
++        }
++    }) else {
++        xodus::tokens::store::TokenStoreError::DeviceAuthentication.report();
++        std::process::exit(1);
++    };
++
++    let runtime_dir = utils::get_runtime_dir();
++    let context = simple_context::SimpleContext::new(device_token, tokens);
++    let cancellation = CancellationToken::new();
++    let socket_path = format!("{runtime_dir}/xodus.sock");
++    let trigger = cancellation.clone();
++    tokio::spawn(async move {
++        tokio::signal::ctrl_c()
++            .await
++            .expect("Failure to handle ctrl_c");
++        trigger.cancel();
++    });
++    {
++        let listener = UnixListener::bind(&socket_path).expect("Unable to bind to socket");
++        let mode = 0o600;
++        let perms = Permissions::from_mode(mode);
++        _ = tokio::fs::set_permissions(&socket_path, perms).await;
++        loop {
++            let accept = tokio::select! {
++                r = listener.accept() => r,
++                _ = cancellation.cancelled() => break,
++            }
++            .expect("Failed to accept");
++
++            let token = cancellation.clone();
++            let context = context.clone();
++            tokio::spawn(async move {
++                connection::router::route(accept.0, token, context).await
++            });
++        }
++    }
++
++    _ = tokio::fs::remove_file(socket_path).await;
++}
+diff --git a/crates/xodus-service/src/main.rs b/crates/xodus-service/src/main.rs
+index 33ff038..63b4e13 100644
+--- a/crates/xodus-service/src/main.rs
++++ b/crates/xodus-service/src/main.rs
+@@ -1,114 +1,4 @@
+-use std::fs::Permissions;
+-use std::os::unix::fs::PermissionsExt;
+-use std::sync::Arc;
+-
+-use tokio::net::UnixListener;
+-use tokio_util::sync::CancellationToken;
+-use tracing_subscriber::Layer;
+-use tracing_subscriber::layer::SubscriberExt;
+-use tracing_subscriber::util::SubscriberInitExt;
+-use xodus::tokens::TokenManager;
+-
+-mod connection;
+-mod account_metadata;
+-mod simple_context;
+-mod store_license;
+-mod store_updates;
+-mod store_user_id;
+-mod utils;
+-mod provider;
+-
+-const XML_MAGIC: u32 = 0x58445358;
+-const PROTO_MAGIC: u32 = 0x58445350;
+-
+ #[tokio::main]
+ async fn main() {
+-    let filter = tracing_subscriber::EnvFilter::from_env("XODUS_LOG");
+-    let registry =
+-        tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_filter(filter));
+-
+-    #[cfg(feature = "tokio_console")]
+-    {
+-        use tracing::level_filters::LevelFilter;
+-        use tracing_subscriber::filter::Targets;
+-
+-        let console_filter = Targets::new()
+-            .with_target("tokio", LevelFilter::TRACE)
+-            .with_target("runtime", LevelFilter::TRACE);
+-        let console_layer = console_subscriber::spawn().with_filter(console_filter);
+-        registry.with(console_layer).init();
+-    }
+-    #[cfg(not(feature = "tokio_console"))]
+-    {
+-        registry.init();
+-    }
+-
+-    // Explicit provider selection, captured BEFORE any global keychain init. The
+-    // service takes no CLI arguments: its parent passes the captured selection
+-    // through these inherited variables, so a portable selection never touches the
+-    // system wallet and a rejected selection never falls back to it.
+-    let tokens = match provider::compose_from_environment() {
+-        Ok(provider::Composition::Portable { tokens, .. }) => Arc::new(tokens),
+-        Ok(provider::Composition::LegacyKeychain) => {
+-            if let Err(error) = xodus::secrets::init_secrets() {
+-                xodus::tokens::store::TokenStoreError::from(error).report();
+-                std::process::exit(1);
+-            }
+-            Arc::new(TokenManager::with_keychain_and_memory())
+-        }
+-        Err(error) => {
+-            // No fallback: report the stable code and exit.
+-            eprintln!("NEXUS_CREDENTIAL_ERROR_V1 {}", error);
+-            std::process::exit(1);
+-        }
+-    };
+-    if let Err(error) =
+-        xodus::tokens::device::ensure_device_credentials(&reqwest::Client::new(), &tokens).await
+-    {
+-        error.report();
+-        std::process::exit(1);
+-    }
+-    let xodus::models::secrets::Token::Legacy(device_token) = (match tokens.get_device_sts_token() {
+-        Ok(token) => token,
+-        Err(error) => {
+-            error.report();
+-            std::process::exit(1);
+-        }
+-    }) else {
+-        xodus::tokens::store::TokenStoreError::DeviceAuthentication.report();
+-        std::process::exit(1);
+-    };
+-
+-    let runtime_dir = utils::get_runtime_dir();
+-    let context = simple_context::SimpleContext::new(device_token, tokens);
+-    let cancellation = CancellationToken::new();
+-    let socket_path = format!("{runtime_dir}/xodus.sock");
+-    let trigger = cancellation.clone();
+-    tokio::spawn(async move {
+-        tokio::signal::ctrl_c()
+-            .await
+-            .expect("Failure to handle ctrl_c");
+-        trigger.cancel();
+-    });
+-    {
+-        let listener = UnixListener::bind(&socket_path).expect("Unable to bind to socket");
+-        let mode = 0o600;
+-        let perms = Permissions::from_mode(mode);
+-        _ = tokio::fs::set_permissions(&socket_path, perms).await;
+-        loop {
+-            let accept = tokio::select! {
+-                r = listener.accept() => r,
+-                _ = cancellation.cancelled() => break,
+-            }
+-            .expect("Failed to accept");
+-
+-            let token = cancellation.clone();
+-            let context = context.clone();
+-            tokio::spawn(async move {
+-                connection::router::route(accept.0, token, context).await
+-            });
+-        }
+-    }
+-
+-    _ = tokio::fs::remove_file(socket_path).await;
++    xodus_service::serve().await;
+ }
+diff --git a/crates/xodus-service/src/utils.rs b/crates/xodus-service/src/utils.rs
+index 1cd44e8..bfb6af7 100644
+--- a/crates/xodus-service/src/utils.rs
++++ b/crates/xodus-service/src/utils.rs
+@@ -5,5 +5,22 @@ pub fn get_runtime_dir() -> String {
+ 
+ #[cfg(target_os = "macos")]
+ pub fn get_runtime_dir() -> String {
+-    return "/tmp/".to_string();
++    runtime_dir_or_tmp(std::env::var("XDG_RUNTIME_DIR").ok())
++}
++
++#[cfg(target_os = "macos")]
++fn runtime_dir_or_tmp(runtime_dir: Option<String>) -> String {
++    runtime_dir.filter(|dir| !dir.is_empty()).unwrap_or_else(|| "/tmp/".to_string())
++}
++
++#[cfg(all(test, target_os = "macos"))]
++mod tests {
++    use super::runtime_dir_or_tmp;
++
++    #[test]
++    fn macos_runtime_dir_honours_xdg_runtime_dir() {
++        assert_eq!(runtime_dir_or_tmp(Some("/tmp/macxus-1".into())), "/tmp/macxus-1");
++        assert_eq!(runtime_dir_or_tmp(Some(String::new())), "/tmp/");
++        assert_eq!(runtime_dir_or_tmp(None), "/tmp/");
++    }
+ }
+diff --git a/crates/xodus/src/api/live/device_response_tests.rs b/crates/xodus/src/api/live/device_response_tests.rs
+index 5c172aa..260516f 100644
+--- a/crates/xodus/src/api/live/device_response_tests.rs
++++ b/crates/xodus/src/api/live/device_response_tests.rs
+@@ -26,7 +26,9 @@ async fn response(status: u16, body: Vec<u8>, chunked: bool) -> Result<DeviceAdd
+     let client = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
+     let received = client.get(format!("http://{address}/synthetic")).send().await.unwrap();
+     let result = device_credential_response(received).await;
+-    server.join().unwrap();
++    // Joining on the runtime thread would stop it from closing the socket the
++    // server is still writing to (macOS has smaller loopback buffers).
++    tokio::task::spawn_blocking(move || server.join().unwrap()).await.unwrap();
+     result
+ }
+ 
+diff --git a/crates/xodus/src/lib.rs b/crates/xodus/src/lib.rs
+index df7251a..b499957 100644
+--- a/crates/xodus/src/lib.rs
++++ b/crates/xodus/src/lib.rs
+@@ -11,6 +11,7 @@ pub mod keyring_unlock;
+ pub mod licensing;
+ pub mod models;
+ pub mod secrets;
++pub mod secrets_bundle;
+ pub mod tokens;
+ 
+ pub const XBOX_LIVE_PACKAGES_PC: &str = "https://packagespc.xboxlive.com";
+diff --git a/crates/xodus/src/secrets.rs b/crates/xodus/src/secrets.rs
+index bc9ac10..ee5ae62 100644
+--- a/crates/xodus/src/secrets.rs
++++ b/crates/xodus/src/secrets.rs
+@@ -1,4 +1,6 @@
+ pub static SERVICE_NAME: &str = "Xodus Service";
++/// Account of the single Keychain item that bundles every secret on macOS.
++pub static BUNDLE_ACCOUNT: &str = "macxus-secrets";
+ 
+ pub fn init_secrets() -> Result<(), keyring_core::Error> {
+     #[cfg(feature = "key-chain-file")]
+@@ -34,7 +36,10 @@ pub fn init_secrets() -> Result<(), keyring_core::Error> {
+ 
+         #[cfg(target_os = "macos")]
+         {
+-            keyring_core::set_default_store(apple_native_keyring_store::keychain::Store::new()?);
++            // One Keychain item for all secrets: one "Always Allow" per binary
++            // instead of one per item (see secrets_bundle.rs).
++            let keychain = apple_native_keyring_store::keychain::Store::new()?;
++            keyring_core::set_default_store(crate::secrets_bundle::BundledStore::new(keychain, SERVICE_NAME, BUNDLE_ACCOUNT));
+         }
+ 
+         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+diff --git a/crates/xodus/src/secrets_bundle.rs b/crates/xodus/src/secrets_bundle.rs
+new file mode 100644
+index 0000000..6f7c726
+--- /dev/null
++++ b/crates/xodus/src/secrets_bundle.rs
+@@ -0,0 +1,244 @@
++//! One keychain item for every Xodus secret.
++//!
++//! macOS binds Keychain access grants to the exact code hash of the binary
++//! that asks (there is no Team ID in a self-signed MACxus build), and it keeps
++//! one grant per item. Six items read by two binaries meant up to twelve
++//! "Always Allow" dialogs per backend build. Keeping all secrets in one item
++//! reduces that to one grant per binary.
++//!
++//! The bundle is a JSON object `{ "<service>\u{0}<user>": "<base64 secret>" }`
++//! stored as the secret of one inner-store credential. Legacy per-user items
++//! are read once, copied into the bundle and deleted, so an existing sign-in
++//! survives the switch without a new login.
++
++use std::any::Any;
++use std::collections::{BTreeMap, HashMap};
++use std::sync::{Arc, Mutex};
++
++use base64::{Engine as _, engine::general_purpose::STANDARD};
++use keyring_core::api::{CredentialApi, CredentialStoreApi};
++use keyring_core::{Credential, CredentialPersistence, CredentialStore, Entry, Error, Result};
++
++type Bundle = BTreeMap<String, String>;
++
++/// The inner store and the one item that holds every secret.
++struct Shared {
++    inner: Arc<CredentialStore>,
++    service: String,
++    account: String,
++    /// Serializes read-modify-write cycles inside one process. Two backend
++    /// processes (xodus-cli and xodus-service) still race in theory; they
++    /// only write during sign-in and token refresh.
++    lock: Mutex<()>,
++}
++
++impl Shared {
++    fn item(&self) -> Result<Entry> {
++        self.inner.build(&self.service, &self.account, None)
++    }
++
++    fn load(&self) -> Result<Bundle> {
++        match self.item()?.get_secret() {
++            Ok(bytes) => serde_json::from_slice::<Bundle>(&bytes)
++                .map_err(|e| Error::BadDataFormat(bytes.clone(), Box::new(e))),
++            Err(Error::NoEntry) => Ok(Bundle::new()),
++            Err(e) => Err(e),
++        }
++    }
++
++    fn save(&self, bundle: &Bundle) -> Result<()> {
++        if bundle.is_empty() {
++            return match self.item()?.delete_credential() {
++                Ok(()) | Err(Error::NoEntry) => Ok(()),
++                Err(e) => Err(e),
++            };
++        }
++        let bytes = serde_json::to_vec(bundle).map_err(|e| Error::PlatformFailure(Box::new(e)))?;
++        self.item()?.set_secret(&bytes)
++    }
++}
++
++pub struct BundledStore {
++    shared: Arc<Shared>,
++}
++
++impl std::fmt::Debug for BundledStore {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "BundledStore({}/{} over {})", self.shared.service, self.shared.account, self.shared.inner.vendor())
++    }
++}
++
++impl BundledStore {
++    pub fn new(inner: Arc<CredentialStore>, service: &str, account: &str) -> Arc<Self> {
++        let shared = Shared { inner, service: service.to_owned(), account: account.to_owned(), lock: Mutex::new(()) };
++        Arc::new(Self { shared: Arc::new(shared) })
++    }
++}
++
++impl CredentialStoreApi for BundledStore {
++    fn vendor(&self) -> String {
++        format!("MACxus single-item bundle over {}", self.shared.inner.vendor())
++    }
++
++    fn id(&self) -> String {
++        format!("bundle:{}/{}:{}", self.shared.service, self.shared.account, self.shared.inner.id())
++    }
++
++    fn build(&self, service: &str, user: &str, _modifiers: Option<&HashMap<&str, &str>>) -> Result<Entry> {
++        if service == self.shared.service && user == self.shared.account {
++            return Err(Error::Invalid("user".into(), "reserved for the secret bundle itself".into()));
++        }
++        let credential = BundledCredential { shared: self.shared.clone(), service: service.to_owned(), user: user.to_owned() };
++        Ok(Entry::new_with_credential(Arc::new(credential)))
++    }
++
++    fn as_any(&self) -> &dyn Any {
++        self
++    }
++
++    fn persistence(&self) -> CredentialPersistence {
++        self.shared.inner.persistence()
++    }
++}
++
++struct BundledCredential {
++    shared: Arc<Shared>,
++    service: String,
++    user: String,
++}
++
++impl std::fmt::Debug for BundledCredential {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "BundledCredential({}/{})", self.service, self.user)
++    }
++}
++
++impl BundledCredential {
++    fn key(&self) -> String {
++        format!("{}\u{0}{}", self.service, self.user)
++    }
++
++    fn legacy(&self) -> Result<Entry> {
++        self.shared.inner.build(&self.service, &self.user, None)
++    }
++
++    /// A per-user item written by an older backend: read, copy into the
++    /// bundle, delete. A legacy item that cannot be deleted is harmless; the
++    /// bundle wins on every later read.
++    fn migrate_legacy(&self, bundle: &mut Bundle) -> Result<Option<Vec<u8>>> {
++        let legacy = self.legacy()?;
++        let secret = match legacy.get_secret() {
++            Ok(bytes) => bytes,
++            Err(Error::NoEntry) => return Ok(None),
++            Err(e) => return Err(e),
++        };
++        bundle.insert(self.key(), STANDARD.encode(&secret));
++        self.shared.save(bundle)?;
++        let _ = legacy.delete_credential();
++        Ok(Some(secret))
++    }
++}
++
++impl CredentialApi for BundledCredential {
++    fn set_secret(&self, secret: &[u8]) -> Result<()> {
++        let _guard = self.shared.lock.lock().expect("bundle lock poisoned");
++        let mut bundle = self.shared.load()?;
++        bundle.insert(self.key(), STANDARD.encode(secret));
++        self.shared.save(&bundle)
++    }
++
++    fn get_secret(&self) -> Result<Vec<u8>> {
++        let _guard = self.shared.lock.lock().expect("bundle lock poisoned");
++        let mut bundle = self.shared.load()?;
++        match bundle.get(&self.key()) {
++            Some(encoded) => STANDARD.decode(encoded).map_err(|_| Error::BadEncoding(encoded.clone().into_bytes())),
++            None => self.migrate_legacy(&mut bundle)?.ok_or(Error::NoEntry),
++        }
++    }
++
++    fn delete_credential(&self) -> Result<()> {
++        let _guard = self.shared.lock.lock().expect("bundle lock poisoned");
++        let mut bundle = self.shared.load()?;
++        if bundle.remove(&self.key()).is_some() {
++            return self.shared.save(&bundle);
++        }
++        // Not in the bundle: clear a legacy item so a removed sign-in does
++        // not resurface through migration. NoEntry propagates as upstream expects.
++        self.legacy()?.delete_credential()
++    }
++
++    fn get_credential(&self) -> Result<Option<Arc<Credential>>> {
++        self.get_secret().map(|_| None)
++    }
++
++    fn get_specifiers(&self) -> Option<(String, String)> {
++        Some((self.service.clone(), self.user.clone()))
++    }
++
++    fn as_any(&self) -> &dyn Any {
++        self
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use keyring_core::api::CredentialStoreApi;
++    use std::sync::Arc;
++
++    fn bundle() -> (Arc<keyring_core::sample::Store>, Arc<BundledStore>) {
++        let inner = keyring_core::sample::Store::new().unwrap();
++        let store = BundledStore::new(inner.clone(), "Xodus Service", "secrets");
++        (inner, store)
++    }
++
++    #[test]
++    fn credential_bundle_round_trips_several_users_through_one_inner_item() {
++        let (inner, store) = bundle();
++        let a = store.build("Xodus Service", "user-tokens", None).unwrap();
++        let b = store.build("Xodus Service", "device-tokens", None).unwrap();
++        a.set_secret(b"alpha").unwrap();
++        b.set_secret(b"beta\0\xff").unwrap();
++        assert_eq!(a.get_secret().unwrap(), b"alpha");
++        assert_eq!(b.get_secret().unwrap(), b"beta\0\xff");
++        // Only the bundle item exists in the inner store.
++        let item = inner.build("Xodus Service", "secrets", None).unwrap();
++        assert!(item.get_secret().is_ok());
++        assert!(matches!(inner.build("Xodus Service", "user-tokens", None).unwrap().get_secret(), Err(keyring_core::Error::NoEntry)));
++    }
++
++    #[test]
++    fn credential_bundle_reports_no_entry_for_unknown_and_deleted_users() {
++        let (_inner, store) = bundle();
++        let entry = store.build("Xodus Service", "user-DA", None).unwrap();
++        assert!(matches!(entry.get_secret(), Err(keyring_core::Error::NoEntry)));
++        assert!(matches!(entry.delete_credential(), Err(keyring_core::Error::NoEntry)));
++        entry.set_secret(b"x").unwrap();
++        entry.delete_credential().unwrap();
++        assert!(matches!(entry.get_secret(), Err(keyring_core::Error::NoEntry)));
++    }
++
++    #[test]
++    fn credential_bundle_migrates_legacy_per_user_items_on_first_read() {
++        let (inner, store) = bundle();
++        inner.build("Xodus Service", "user-tokens", None).unwrap().set_secret(b"legacy").unwrap();
++        let entry = store.build("Xodus Service", "user-tokens", None).unwrap();
++        assert_eq!(entry.get_secret().unwrap(), b"legacy");
++        // Migrated into the bundle and removed from the legacy item.
++        assert!(matches!(inner.build("Xodus Service", "user-tokens", None).unwrap().get_secret(), Err(keyring_core::Error::NoEntry)));
++        assert_eq!(entry.get_secret().unwrap(), b"legacy");
++    }
++
++    #[test]
++    fn credential_bundle_keeps_other_users_when_one_is_rewritten_or_deleted() {
++        let (_inner, store) = bundle();
++        let a = store.build("Xodus Service", "user-tokens", None).unwrap();
++        let b = store.build("Xodus Service", "user-session", None).unwrap();
++        a.set_secret(b"one").unwrap();
++        b.set_secret(b"two").unwrap();
++        a.set_secret(b"one-v2").unwrap();
++        b.delete_credential().unwrap();
++        assert_eq!(a.get_secret().unwrap(), b"one-v2");
++        assert!(matches!(b.get_secret(), Err(keyring_core::Error::NoEntry)));
++    }
++}
+diff --git a/crates/xodus/src/tokens/session.rs b/crates/xodus/src/tokens/session.rs
+index 38c4b2b..224caae 100644
+--- a/crates/xodus/src/tokens/session.rs
++++ b/crates/xodus/src/tokens/session.rs
+@@ -53,19 +53,34 @@ async fn renewal_lock_at(
+     if !dir.is_dir() || dir.uid() != uid || dir.mode() & 0o077 != 0 {
+         return Err(std::io::Error::other("Unsafe session lock directory"));
+     }
+-    let file = std::fs::OpenOptions::new()
+-        .read(true)
+-        .write(true)
+-        .create(true)
+-        .truncate(false)
+-        .mode(0o600)
+-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+-        .open(root.join("device.lock"))?;
++    let deadline = tokio::time::Instant::now() + wait;
++    let file = loop {
++        match std::fs::OpenOptions::new()
++            .read(true)
++            .write(true)
++            .create(true)
++            .truncate(false)
++            .mode(0o600)
++            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
++            .open(root.join("device.lock"))
++        {
++            Ok(file) => break file,
++            // APFS can answer ENOENT when two processes create the same file
++            // at the same moment.
++            Err(error)
++                if cfg!(target_os = "macos")
++                    && error.kind() == std::io::ErrorKind::NotFound
++                    && tokio::time::Instant::now() < deadline =>
++            {
++                tokio::time::sleep(WaitDuration::from_millis(1)).await
++            }
++            Err(error) => return Err(error),
++        }
++    };
+     let meta = file.metadata()?;
+     if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+         return Err(std::io::Error::other("Unsafe session lock"));
+     }
+-    let deadline = tokio::time::Instant::now() + wait;
+     loop {
+         match fs2::FileExt::try_lock_exclusive(&file) {
+             Ok(()) => return Ok(file),
+diff --git a/crates/xodus/src/tokens/transaction.rs b/crates/xodus/src/tokens/transaction.rs
+index 978c508..cac4a19 100644
+--- a/crates/xodus/src/tokens/transaction.rs
++++ b/crates/xodus/src/tokens/transaction.rs
+@@ -15,15 +15,24 @@ pub(crate) fn lock_at(root: &Path, wait: Duration) -> io::Result<File> {
+     if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+         return Err(io::Error::other("Unsafe credential lock directory"));
+     }
+-    let fd = unsafe { libc::openat(directory.as_raw_fd(), c"store.lock".as_ptr(),
+-        libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK, 0o600) };
+-    if fd < 0 { return Err(io::Error::last_os_error()); }
++    let deadline = Instant::now() + wait;
++    let fd = loop {
++        let fd = unsafe { libc::openat(directory.as_raw_fd(), c"store.lock".as_ptr(),
++            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK, 0o600) };
++        if fd >= 0 { break fd; }
++        let error = io::Error::last_os_error();
++        // APFS can answer ENOENT when two processes create the same file at
++        // the same moment. The directory is held open, so trying again is safe.
++        if !cfg!(target_os = "macos") || error.kind() != io::ErrorKind::NotFound || Instant::now() >= deadline {
++            return Err(error);
++        }
++        std::thread::sleep(Duration::from_millis(1));
++    };
+     let file = unsafe { File::from_raw_fd(fd) };
+     let meta = file.metadata()?;
+     if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+         return Err(io::Error::other("Unsafe credential lock file"));
+     }
+-    let deadline = Instant::now() + wait;
+     loop {
+         match fs2::FileExt::try_lock_exclusive(&file) {
+             Ok(()) => return Ok(file),
+diff --git a/scripts/test-macos.sh b/scripts/test-macos.sh
+new file mode 100755
+index 0000000..0a55d8f
+--- /dev/null
++++ b/scripts/test-macos.sh
+@@ -0,0 +1,24 @@
++#!/bin/zsh
++# Builds and runs every account-free test on macOS, all test programs at once.
++# The DLC projection host is Linux only (FUSE).
++cd "${0:A:h}/.." || exit 1
++export TMPDIR="$(cd "${TMPDIR:-/tmp}" && pwd -P)/"   # the credential store refuses symlinked parents (/var)
++out=$(mktemp -d)
++cargo test --locked --no-default-features --features xodus-cli/msixvc2-stage --workspace \
++  --exclude xodus-dlc-projection-host --no-run --message-format=json 2>$out/build.log |
++  /usr/bin/python3 -c 'import json,sys
++for l in sys.stdin:
++    d=json.loads(l)
++    if d.get("executable") and d.get("profile",{}).get("test"): print(d["executable"], d["manifest_path"].rsplit("/",1)[0])' > $out/list
++[[ -s $out/list ]] || { tail -40 $out/build.log; exit 1 }
++while read -r bin dir; do
++  ( cd $dir; perl -e '$SIG{INT}="DEFAULT"; alarm 90; exec @ARGV' $bin > $out/${bin:t}.log 2>&1; echo $? > $out/${bin:t}.rc ) &
++done < $out/list
++wait
++bad=0
++for rc in $out/*.rc; do
++  log=${rc%.rc}.log
++  print -r -- "${${rc:t}%-*.rc}: $(command grep '^test result' $log)"
++  [[ $(<$rc) == 0 ]] || { bad=1; print "FAILED (exit $(<$rc)): $log"; command grep -E 'FAILED$|panicked at|running for over' $log }
++done
++exit $bad
+-- 
+2.54.0 (Apple Git-157)
+

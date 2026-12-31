@@ -17,6 +17,9 @@ I tuoi giochi PC del Microsoft Store / PC Game Pass, sui Mac Apple Silicon.
 
 </div>
 
+> [!NOTE]
+> This is a fork. Its addition is in [marble/](marble/README.md): the newest Nexus backend (0.2.24) brought to macOS, for the Xbox store in [Marble](https://github.com/byaydenrx/Marble). The MACxus app below is unchanged; get it from [the original](https://github.com/fladnaG86/MACxus).
+
 > [!CAUTION]
 > MACxus is an independent, unofficial macOS port of [Xodus Nexus](https://github.com/domsvoboda/xodus-nexus), which is built on [Xodus](https://github.com/xodus-gaming/xodus). It is **not** made by the Xodus or Xodus Nexus developers, and it is not affiliated with Microsoft, Xbox, Apple or CodeWeavers. Report MACxus problems **only** [here](https://github.com/fladnaG86/MACxus/issues).
 >
