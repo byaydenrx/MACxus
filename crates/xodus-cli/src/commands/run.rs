@@ -36,6 +36,7 @@ async fn playfab_auth_header(client: &reqwest::Client, tokens: &TokenManager) ->
     xodus::api::xbox::get_xsts_auth_header(xsts).ok()
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 const LAUNCH_STUB_SUFFIX: &str = ".xodus-launch.exe";
 const LAUNCH_VIEW_PREFIXES: [&str; 3] = [".xodus-chain-", ".xodus-offline-", ".xodus-mounts-"];
 const LAUNCH_VIEW_LOCK_SUFFIX: &str = ".lock";
@@ -401,6 +402,7 @@ fn wine_exit_code(status: std::process::ExitStatus) -> u8 {
 
 // Real files in a full launch view must not be redirected back into memfds.
 // Keep source mappings and encrypted DLL mappings; no title/EAC special case.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn launch_file_maps(
     fds: &[(&String, RawFd)],
     source: &Path,
@@ -582,6 +584,7 @@ fn launch_view_directory(source_root: &Path, prefix: &str) -> std::io::Result<La
     swept_launch_view(source_root, &std::env::temp_dir(), prefix)
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn create_launch_chain_mirror(
     source_root: &Path,
     entry_suffix: &str,
@@ -636,6 +639,7 @@ fn create_launch_chain_mirror(
     Ok((mirror, entry, executable_count, bytes))
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn create_launch_mirror(
     source_root: &Path,
     entry_suffix: &str,
@@ -749,6 +753,303 @@ fn write_launch_stub(stub_path: &Path, fd: RawFd, materialize: bool) -> std::io:
     Ok(image_len)
 }
 
+// Once the launcher has quit, stderr is a closed pipe and Rust ignores
+// SIGPIPE, so eprintln! would panic with EPIPE and skip the RAM-disk cleanup.
+// macOS cleanup paths log through this instead and drop write errors.
+#[cfg(target_os = "macos")]
+macro_rules! log_err {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+// A stop (SIGINT/SIGTERM/SIGHUP) can arrive while images are still being
+// decrypted, before Wine exists. The handler records it; once Wine runs, it
+// is forwarded to Wine so the normal sync-back and cleanup path follows.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct LaunchInterrupt {
+    requested: std::sync::atomic::AtomicBool,
+    wine_pid: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(target_os = "macos")]
+impl LaunchInterrupt {
+    /// Signal handler body; returns the Wine pid to forward SIGINT to, if any.
+    fn on_signal(&self) -> Option<u32> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.requested.store(true, SeqCst);
+        Some(self.wine_pid.load(SeqCst)).filter(|pid| *pid > 0)
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.requested.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Registers Wine; true when a stop arrived before the handler could see
+    /// the pid, so the caller must stop Wine itself.
+    fn wine_started(&self, pid: u32) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.wine_pid.store(pid, SeqCst);
+        self.requested.load(SeqCst)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn interrupt_wine(pid: u32) {
+    if pid > 0 {
+        let _ = kill(Pid::from_raw(pid as i32), Signal::SIGINT);
+    }
+}
+
+// Exit status of a launch stopped before the game started (128 + SIGINT).
+#[cfg(target_os = "macos")]
+const STOPPED_BEFORE_LAUNCH: u8 = 130;
+
+// CrossOver's Wine has no WINE_DLL_FILE_MAP/WINE_EXE_FILE_MAP, so on macOS every
+// encrypted image (exe and dll) must exist as a real decrypted file.
+#[cfg(target_os = "macos")]
+fn macos_decrypted_files(encrypted: &[(&String, RawFd)]) -> std::io::Result<HashMap<PathBuf, RawFd>> {
+    encrypted.iter().map(|(name, fd)| Ok((checked_relative_path(name)?, *fd))).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn collect_directories(root: &Path, relative: &Path, found: &mut HashSet<PathBuf>) -> std::io::Result<()> {
+    for item in std::fs::read_dir(root.join(relative))? {
+        let item = item?;
+        if item.file_type()?.is_dir() {
+            let child = relative.join(item.file_name());
+            collect_directories(root, &child, found)?;
+            found.insert(child);
+        }
+    }
+    Ok(())
+}
+
+// Rebuilds the package tree in `view_root` with real directories, decrypted
+// encrypted images and symlinks for everything else, so files the game creates
+// stay in the view (and are copied back by `sync_back`).
+#[cfg(target_os = "macos")]
+fn create_macos_launch_view(
+    source_root: &Path,
+    view_root: &Path,
+    encrypted: &[(&String, RawFd)],
+) -> std::io::Result<()> {
+    let decrypted = macos_decrypted_files(encrypted)?;
+    let mut real_directories = HashSet::new();
+    collect_directories(source_root, Path::new(""), &mut real_directories)?;
+    let decrypted_files: HashSet<PathBuf> = decrypted.keys().cloned().collect();
+    populate_launch_view(source_root, view_root, Path::new(""), &real_directories, &decrypted_files)?;
+    for (relative, fd) in &decrypted {
+        write_launch_stub(&view_root.join(relative), *fd, true)?;
+    }
+    hide_app_local_runtime(view_root)?;
+    Ok(())
+}
+
+// Wine loads DLLs from the executable's folder before system32, so a game that
+// ships the Windows GDK runtime would bypass the prefix's Xodus xgameruntime and
+// fail to initialize without Gaming Services. Only the view loses it; the
+// package stays untouched.
+#[cfg(target_os = "macos")]
+fn hide_app_local_runtime(directory: &Path) -> std::io::Result<()> {
+    for item in std::fs::read_dir(directory)? {
+        let item = item?;
+        let file_type = item.file_type()?;
+        if file_type.is_dir() {
+            hide_app_local_runtime(&item.path())?;
+        } else if item.file_name().to_string_lossy().eq_ignore_ascii_case("xgameruntime.dll") {
+            std::fs::remove_file(item.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_image_sizes(encrypted: &[(&String, RawFd)]) -> HashSet<u64> {
+    encrypted.iter().filter_map(|(_, fd)| {
+        // Borrow the decrypted image without taking ownership.
+        let image = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(*fd) });
+        image.metadata().ok().map(|metadata| metadata.len())
+    }).collect()
+}
+
+// A renamed or copied decrypted image must never reach the package folder:
+// any PE file with the size of a decrypted image is treated as one.
+#[cfg(target_os = "macos")]
+fn looks_like_decrypted_image(path: &Path, len: u64, image_sizes: &HashSet<u64>) -> bool {
+    use std::io::Read;
+    if !image_sizes.contains(&len) {
+        return false;
+    }
+    let mut head = [0u8; 2];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)).map_or(true, |_| head == *b"MZ")
+}
+
+// Never write through a symlink inside the package: every existing component
+// of the target must be a real file or directory.
+#[cfg(target_os = "macos")]
+fn package_target_is_safe(source_root: &Path, relative: &Path) -> bool {
+    let mut current = source_root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn sync_back_directory(
+    view_root: &Path,
+    source_root: &Path,
+    relative: &Path,
+    decrypted: &HashSet<PathBuf>,
+    image_sizes: &HashSet<u64>,
+    copied: &mut usize,
+) -> std::io::Result<()> {
+    for item in std::fs::read_dir(view_root.join(relative))? {
+        let item = item?;
+        // .fseventsd, .Trashes, .xodus-owner, ... belong to the volume.
+        if relative.as_os_str().is_empty() && item.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let child = relative.join(item.file_name());
+        let file_type = item.file_type()?;
+        if file_type.is_symlink() || decrypted.contains(&child) {
+            continue;
+        }
+        if file_type.is_dir() {
+            sync_back_directory(view_root, source_root, &child, decrypted, image_sizes, copied)?;
+        } else if file_type.is_file() {
+            if looks_like_decrypted_image(&item.path(), item.metadata()?.len(), image_sizes) {
+                log_err!("not keeping {}: it matches a decrypted package image", child.display());
+                continue;
+            }
+            if !package_target_is_safe(source_root, &child) {
+                log_err!("not keeping {}: the game folder has a symlink on that path", child.display());
+                continue;
+            }
+            let target = source_root.join(&child);
+            let result = target.parent().map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|_| std::fs::copy(item.path(), &target));
+            match result {
+                Ok(_) => *copied += 1,
+                Err(error) => log_err!("could not keep {} written by the game: {error}", child.display()),
+            }
+        }
+    }
+    Ok(())
+}
+
+// Copies regular files the game created or replaced in the launch view back
+// into the package directory before the RAM disk is detached.
+#[cfg(target_os = "macos")]
+fn sync_back(
+    view_root: &Path,
+    source_root: &Path,
+    decrypted: &HashSet<PathBuf>,
+    image_sizes: &HashSet<u64>,
+) -> std::io::Result<usize> {
+    let mut copied = 0;
+    sync_back_directory(view_root, source_root, Path::new(""), decrypted, image_sizes, &mut copied)?;
+    Ok(copied)
+}
+
+#[cfg(target_os = "macos")]
+fn keep_game_files(view_root: &Path, source_root: &Path, decrypted: &HashSet<PathBuf>, image_sizes: &HashSet<u64>) {
+    match sync_back(view_root, source_root, decrypted, image_sizes) {
+        Ok(0) => {}
+        Ok(count) => log_err!("kept {count} files written by the game in its folder"),
+        Err(err) => log_err!("could not keep files written by the game: {err}"),
+    }
+}
+
+// Marks a launch-view RAM disk with the PID of the xodus-cli that owns it.
+#[cfg(target_os = "macos")]
+const LAUNCH_VIEW_OWNER: &str = ".xodus-owner";
+
+#[cfg(target_os = "macos")]
+fn is_stale_owner(contents: &str, alive: impl Fn(i32) -> bool) -> bool {
+    match contents.trim().parse::<i32>() {
+        Ok(pid) if pid > 0 => !alive(pid),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn process_alive(pid: i32) -> bool {
+    !matches!(kill(Pid::from_raw(pid), None::<Signal>), Err(nix::errno::Errno::ESRCH))
+}
+
+#[cfg(target_os = "macos")]
+fn plist_string(dict: &str, key: &str) -> Option<String> {
+    let after_key = &dict[dict.find(&format!("<key>{key}</key>"))? + key.len() + 11..];
+    let value = after_key.trim_start().strip_prefix("<string>")?;
+    let value = &value[..value.find("</string>")?];
+    Some(value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+        .replace("&apos;", "'").replace("&amp;", "&"))
+}
+
+// (device, mount point) of every mounted entity in `hdiutil info -plist`.
+#[cfg(target_os = "macos")]
+fn attached_mounts(plist: &str) -> Vec<(String, PathBuf)> {
+    plist.split("<dict>").filter_map(|chunk| {
+        let dict = &chunk[..chunk.find("</dict>").unwrap_or(chunk.len())];
+        Some((plist_string(dict, "dev-entry")?, PathBuf::from(plist_string(dict, "mount-point")?)))
+    }).collect()
+}
+
+#[cfg(target_os = "macos")]
+async fn detach_launch_view(mount_point: &Path, device: &str) {
+    match Command::new("/sbin/umount").arg("-f").arg(mount_point).status().await {
+        Ok(status) if status.success() => {}
+        Ok(status) => log_err!("umount {} failed: {status}", mount_point.display()),
+        Err(err) => log_err!("umount {} failed: {err}", mount_point.display()),
+    }
+    match Command::new("/usr/bin/hdiutil").arg("detach").arg("-force").arg(device).status().await {
+        Ok(status) if status.success() => {}
+        Ok(status) => log_err!("hdiutil detach {device} failed: {status}"),
+        Err(err) => log_err!("hdiutil detach {device} failed: {err}"),
+    }
+    let _ = std::fs::remove_dir(mount_point);
+}
+
+// A launch killed by SIGKILL leaves its RAM disk (with decrypted images)
+// attached; detach those whose owner process is gone. Unmarked disks are
+// never touched.
+#[cfg(target_os = "macos")]
+async fn sweep_stale_ram_disks() {
+    let Ok(output) = Command::new("/usr/bin/hdiutil").arg("info").arg("-plist").output().await else {
+        return;
+    };
+    for (device, mount_point) in attached_mounts(&String::from_utf8_lossy(&output.stdout)) {
+        let Ok(owner) = std::fs::read_to_string(mount_point.join(LAUNCH_VIEW_OWNER)) else {
+            continue;
+        };
+        if is_stale_owner(&owner, process_alive) {
+            log_err!("detaching a stale launch view left by process {} at {}", owner.trim(), mount_point.display());
+            detach_launch_view(&mount_point, &device).await;
+        }
+    }
+}
+
+// Room on the RAM disk for the view's directories, symlinks and game writes.
+#[cfg(target_os = "macos")]
+fn macos_view_reserve(source_root: &Path) -> u64 {
+    fn entries(directory: &Path) -> u64 {
+        std::fs::read_dir(directory).map(|items| items.flatten().map(|item| {
+            1 + if item.file_type().is_ok_and(|kind| kind.is_dir()) { entries(&item.path()) } else { 0 }
+        }).sum()).unwrap_or(0)
+    }
+    128 * 1024 * 1024 + entries(source_root) * 8 * 1024
+}
+
 #[cfg(target_os = "linux")]
 fn make_temp_file(_folder: &str) -> std::io::Result<std::fs::File> {
     let fd = memfd_create("xodus", MemfdFlags::CLOEXEC).map_err(std::io::Error::from)?;
@@ -765,13 +1066,15 @@ fn make_temp_file(folder: &str) -> std::io::Result<std::fs::File> {
 }
 
 #[cfg(target_os = "macos")]
-async fn prepare(lfiles: &HashMap<String, SegmentFile>) -> (impl AsyncFnOnce(), String) {
+async fn prepare(lfiles: &HashMap<String, SegmentFile>, view_reserve: u64) -> (impl AsyncFnOnce(), String) {
+    // Each image is held twice: the unlinked decryption buffer and its copy
+    // in the launch view.
     let disk_size: u64 = lfiles
         .iter()
         .filter(|f| f.1.keep_encrypted)
-        .map(|f| f.1.length + 4 * PAGE_SIZE as u64)
-        .reduce(|o, s| o + s)
-        .unwrap();
+        .map(|f| 2 * (f.1.length + 4 * PAGE_SIZE as u64))
+        .sum::<u64>()
+        + view_reserve;
 
     let device_s = String::from_utf8(
         Command::new("/usr/bin/hdiutil")
@@ -787,7 +1090,7 @@ async fn prepare(lfiles: &HashMap<String, SegmentFile>) -> (impl AsyncFnOnce(), 
 
     let device = device_s.trim();
 
-    let vol = uuid::Uuid::new_v4().to_string();
+    let vol = format!("xodus-{}", uuid::Uuid::new_v4());
 
     let fmt = Command::new("/sbin/newfs_hfs")
         .arg("-v")
@@ -798,8 +1101,9 @@ async fn prepare(lfiles: &HashMap<String, SegmentFile>) -> (impl AsyncFnOnce(), 
         .unwrap();
     assert!(fmt.success());
 
-    let mount_dir_obj = tempdir().unwrap();
-    let mount_dir = mount_dir_obj.path().to_str().unwrap();
+    // Keep the mount point: dropping a TempDir would walk the mounted volume.
+    let mount_dir_obj = tempdir().unwrap().keep();
+    let mount_dir = mount_dir_obj.to_str().unwrap();
 
     let mnt = Command::new("/sbin/mount")
         .arg("-t")
@@ -813,27 +1117,13 @@ async fn prepare(lfiles: &HashMap<String, SegmentFile>) -> (impl AsyncFnOnce(), 
         .await
         .unwrap();
     assert!(mnt.success());
-    let mount_dir_cl = mount_dir.to_string();
+    if let Err(err) = std::fs::write(mount_dir_obj.join(LAUNCH_VIEW_OWNER), std::process::id().to_string()) {
+        log_err!("could not mark the launch view owner: {err}");
+    }
+    let mount_point = mount_dir_obj.clone();
     let device_cl = device.to_string();
     (
-        async move || {
-            let mnt = Command::new("/sbin/umount")
-                .arg("-f")
-                .arg(mount_dir_cl)
-                .status()
-                .await
-                .unwrap();
-            assert!(mnt.success());
-
-            let mnt = Command::new("/usr/bin/hdiutil")
-                .arg("detach")
-                .arg("-force")
-                .arg(&device_cl)
-                .status()
-                .await
-                .unwrap();
-            assert!(mnt.success());
-        },
+        async move || detach_launch_view(&mount_point, &device_cl).await,
         mount_dir.to_owned(),
     )
 }
@@ -872,6 +1162,9 @@ pub async fn run(
     // never a stale ambient one and never an implicit legacy fallback.
     provider: Option<&crate::provider::CapturedProvider>,
 ) -> ExitCode {
+    #[cfg(target_os = "macos")]
+    sweep_stale_ram_disks().await;
+
     let mut lfiles: HashMap<String, SegmentFile> = HashMap::new();
 
     let out: &Path = Path::new(&source);
@@ -948,11 +1241,34 @@ pub async fn run(
 
     let mut opened_images = vec![];
 
+    // macOS: from here on a stop must still sync back and detach the RAM disk.
+    #[cfg(target_os = "macos")]
+    let interrupt = std::sync::Arc::new(LaunchInterrupt::default());
+    #[cfg(target_os = "macos")]
+    {
+        let handler = interrupt.clone();
+        ctrlc::set_handler(move || {
+            if let Some(pid) = handler.on_signal() {
+                interrupt_wine(pid);
+            }
+        })
+        .expect("failed to install Ctrl+C handler");
+    }
+
+    #[cfg(target_os = "macos")]
+    let (cleanup, mount_dir) = prepare(&lfiles, macos_view_reserve(&out_absolute)).await;
+    #[cfg(not(target_os = "macos"))]
     let (cleanup, mount_dir) = prepare(&lfiles).await;
 
     for file in &lfiles {
         if !file.1.keep_encrypted {
             continue;
+        }
+        #[cfg(target_os = "macos")]
+        if interrupt.stop_requested() {
+            log_err!("launch stopped while preparing the game");
+            cleanup().await;
+            return ExitCode::from(STOPPED_BEFORE_LAUNCH);
         }
         let relative = match resolve_package_file(out, file.0) {
             Ok(relative) => relative,
@@ -1006,6 +1322,32 @@ pub async fn run(
     };
     let entry_suffix = entry_name.trim_start_matches('\\');
 
+    // macOS: the launch view is the RAM disk itself; --materialize-exe and
+    // --materialize-chain are implied because Wine cannot take file maps.
+    #[cfg(target_os = "macos")]
+    let _ = (materialize_exe, materialize_chain, entry_fd);
+    #[cfg(target_os = "macos")]
+    let view_root = std::fs::canonicalize(&mount_dir).unwrap_or_else(|_| PathBuf::from(&mount_dir));
+    #[cfg(target_os = "macos")]
+    let (stub_path, decrypted, image_sizes) = match create_macos_launch_view(&out_absolute, &view_root, &fds)
+        .and_then(|_| Ok((view_root.join(checked_relative_path(entry_suffix)?), macos_decrypted_files(&fds)?)))
+    {
+        Ok((entry, decrypted)) => {
+            eprintln!(
+                "created a RAM disk launch view with {} decrypted images at {}",
+                decrypted.len(),
+                view_root.display()
+            );
+            (entry, decrypted.into_keys().collect::<HashSet<PathBuf>>(), macos_image_sizes(&fds))
+        }
+        Err(err) => {
+            eprintln!("failed to create the macOS launch view: {}", err);
+            cleanup().await;
+            return ExitCode::FAILURE;
+        }
+    };
+
+    #[cfg(not(target_os = "macos"))]
     let (launch_mirror, stub_path, mirror_nt_prefix) = if materialize_chain {
         match create_launch_chain_mirror(&out_absolute, entry_suffix, &fds) {
             Ok((mirror, path, count, bytes)) => {
@@ -1045,11 +1387,13 @@ pub async fn run(
         )
     };
 
+    #[cfg(not(target_os = "macos"))]
     let (env_value, exe_env_value) = launch_file_maps(
         &fds, &out_absolute, mirror_nt_prefix.as_deref(), entry_name, entry_fd,
         &stub_path, materialize_chain,
     );
 
+    #[cfg(not(target_os = "macos"))]
     let image_len = if materialize_chain {
         0
     } else {
@@ -1066,6 +1410,7 @@ pub async fn run(
             }
         }
     };
+    #[cfg(not(target_os = "macos"))]
     if materialize_exe && !materialize_chain {
         eprintln!(
             "created a temporary offline view with {} decrypted bytes at {}",
@@ -1077,11 +1422,22 @@ pub async fn run(
     let mount_workspace = DlcMountWorkspace::new(&out_absolute)
         .inspect_err(|error| eprintln!("could not prepare downloadable content workspace: {error}"))
         .ok();
+    #[cfg(not(target_os = "macos"))]
     let mut command = Command::new(wine);
+    #[cfg(not(target_os = "macos"))]
     command
         .arg(&stub_path)
         .env("WINE_DLL_FILE_MAP", env_value)
         .env("WINE_EXE_FILE_MAP", exe_env_value);
+    // current_dir moves into the view, so resolve a relative wine path first.
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new(std::fs::canonicalize(&wine).unwrap_or_else(|_| PathBuf::from(&wine)));
+    #[cfg(target_os = "macos")]
+    command.arg(format!("Z:{}", stub_path.to_string_lossy().replace('/', "\\")));
+    #[cfg(target_os = "macos")]
+    if let Some(directory) = stub_path.parent() {
+        command.current_dir(directory);
+    }
     command.env_remove(MOUNT_WORKSPACE_ENV);
     #[cfg(target_os = "linux")]
     command.env_remove(crate::dlc_view_launch::PORT_ENV).env_remove(crate::dlc_view_launch::KEY_ENV);
@@ -1103,6 +1459,7 @@ pub async fn run(
         None => crate::provider::CapturedProvider::clear_from(command.as_std_mut()),
     }
     let inherit_views = (|| -> std::io::Result<()> {
+        #[cfg(not(target_os = "macos"))]
         if let Some(view) = &launch_mirror { view.inherit_into(command.as_std_mut())?; }
         if let Some(workspace) = &mount_workspace { workspace.configure(&mut command)?; }
         Ok(())
@@ -1110,8 +1467,10 @@ pub async fn run(
     if let Err(error) = inherit_views {
         eprintln!("could not attach launch workspace to Wine: {error}");
         drop(command);
+        #[cfg(not(target_os = "macos"))]
         let _ = std::fs::remove_file(&stub_path);
         drop(mount_workspace);
+        #[cfg(not(target_os = "macos"))]
         drop(launch_mirror);
         cleanup().await;
         return ExitCode::FAILURE;
@@ -1144,6 +1503,14 @@ pub async fn run(
         }
     }
 
+    #[cfg(target_os = "macos")]
+    if interrupt.stop_requested() {
+        log_err!("launch stopped before the game started");
+        keep_game_files(&view_root, &out_absolute, &decrypted, &image_sizes);
+        cleanup().await;
+        return ExitCode::from(STOPPED_BEFORE_LAUNCH);
+    }
+
     #[cfg(target_os = "linux")]
     let dlc_view_host = if let Some(view) = mount_workspace.as_ref().and_then(|ws| ws.view.as_ref()) {
         crate::dlc_view_launch::DlcViewHost::start(view.path(), |command| view.inherit_into(command)).await
@@ -1158,11 +1525,15 @@ pub async fn run(
         Ok(child) => child,
         Err(err) => {
             eprintln!("failed to start Wine: {}", err);
+            #[cfg(not(target_os = "macos"))]
             let _ = std::fs::remove_file(&stub_path);
             #[cfg(target_os = "linux")]
             if let Some(host) = dlc_view_host { host.stop().await; }
             drop(mount_workspace);
+            #[cfg(not(target_os = "macos"))]
             drop(launch_mirror);
+            #[cfg(target_os = "macos")]
+            keep_game_files(&view_root, &out_absolute, &decrypted, &image_sizes);
             cleanup().await;
             return ExitCode::FAILURE;
         }
@@ -1170,20 +1541,30 @@ pub async fn run(
 
     let pid = wn.id().unwrap();
 
+    #[cfg(not(target_os = "macos"))]
     ctrlc::set_handler(move || {
         if pid > 0 {
             let _ = kill(Pid::from_raw(pid as i32), Signal::SIGINT);
         }
     })
     .expect("failed to install Ctrl+C handler");
+    // A stop that raced the spawn never saw the pid: forward it now.
+    #[cfg(target_os = "macos")]
+    if interrupt.wine_started(pid) {
+        interrupt_wine(pid);
+    }
 
     let status = wn.wait().await.unwrap();
 
+    #[cfg(not(target_os = "macos"))]
     let _ = std::fs::remove_file(&stub_path);
     #[cfg(target_os = "linux")]
     if let Some(host) = dlc_view_host { host.stop().await; }
     drop(mount_workspace);
+    #[cfg(not(target_os = "macos"))]
     drop(launch_mirror);
+    #[cfg(target_os = "macos")]
+    keep_game_files(&view_root, &out_absolute, &decrypted, &image_sizes);
     cleanup().await;
 
     ExitCode::from(wine_exit_code(status))
@@ -2045,6 +2426,8 @@ mod tests {
         assert_eq!(std::fs::read(nested.join("WITCHER3.EXE")).unwrap(), b"encrypted source fixture");
     }
 
+    // Needs two files whose names differ only in case, which APFS cannot hold.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn case_resolver_prefers_exact_paths_and_rejects_ambiguity_or_root_escape() {
         let root = tempfile::tempdir().unwrap();
@@ -2067,5 +2450,241 @@ mod tests {
         // Online without an offline lease (not the designated device, or
         // offline play turned off): the runtime neither uses nor keeps it.
         assert_eq!(offline_identity_mode(false, false), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    struct MacosFixture {
+        _root: tempfile::TempDir,
+        source: PathBuf,
+        view: PathBuf,
+        _images: Vec<std::fs::File>,
+        names: Vec<String>,
+    }
+
+    // source: Game.exe (encrypted), GameAssembly.dll (encrypted), Data/a.bin (plain)
+    #[cfg(target_os = "macos")]
+    fn macos_fixture() -> MacosFixture {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("game");
+        let view = root.path().join("view");
+        std::fs::create_dir_all(source.join("Data")).unwrap();
+        std::fs::create_dir(&view).unwrap();
+        std::fs::write(source.join("Game.exe"), b"encrypted exe").unwrap();
+        std::fs::write(source.join("GameAssembly.dll"), b"encrypted dll").unwrap();
+        std::fs::write(source.join("Data/a.bin"), b"plain data").unwrap();
+        let mut images = vec![];
+        for _ in 0..2 {
+            let mut image = tempfile::tempfile().unwrap();
+            image.write_all(&fake_pe()).unwrap();
+            images.push(image);
+        }
+        MacosFixture {
+            _root: root,
+            source,
+            view,
+            _images: images,
+            names: vec![String::from("Game.exe"), String::from("GameAssembly.dll")],
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl MacosFixture {
+        fn fds(&self) -> Vec<(&String, RawFd)> {
+            self.names.iter().zip(&self._images).map(|(name, image)| (name, image.as_raw_fd())).collect()
+        }
+
+        fn image_sizes(&self) -> HashSet<u64> {
+            macos_image_sizes(&self.fds())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_launch_view_materializes_exes_and_dlls() {
+        let fixture = macos_fixture();
+        let view = &fixture.view;
+        create_macos_launch_view(&fixture.source, view, &fixture.fds()).unwrap();
+        assert!(!view.join("Game.exe").symlink_metadata().unwrap().is_symlink());
+        assert!(!view.join("GameAssembly.dll").symlink_metadata().unwrap().is_symlink());
+        assert!(view.join("Data/a.bin").symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read(view.join("Game.exe")).unwrap(), fake_pe());
+        assert_eq!(std::fs::read(view.join("GameAssembly.dll")).unwrap(), fake_pe());
+        assert_eq!(std::fs::read(view.join("Data/a.bin")).unwrap(), b"plain data");
+        assert_eq!(std::fs::read(fixture.source.join("Game.exe")).unwrap(), b"encrypted exe");
+        assert_eq!(std::fs::read(fixture.source.join("GameAssembly.dll")).unwrap(), b"encrypted dll");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_launch_view_hides_app_local_xgameruntime() {
+        let fixture = macos_fixture();
+        let view = &fixture.view;
+        std::fs::create_dir_all(fixture.source.join("Bin")).unwrap();
+        std::fs::write(fixture.source.join("Bin/XGameRuntime.dll"), b"windows runtime").unwrap();
+        std::fs::write(fixture.source.join("Bin/other.dll"), b"other").unwrap();
+        create_macos_launch_view(&fixture.source, view, &fixture.fds()).unwrap();
+        assert!(view.join("Bin/XGameRuntime.dll").symlink_metadata().is_err());
+        assert!(view.join("Bin/other.dll").symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read(fixture.source.join("Bin/XGameRuntime.dll")).unwrap(), b"windows runtime");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_launch_view_rejects_images_outside_the_package() {
+        let fixture = macos_fixture();
+        let outside = String::from("..\\Game.exe");
+        let image = tempfile::tempfile().unwrap();
+        let fds = [(&outside, image.as_raw_fd())];
+        assert!(create_macos_launch_view(&fixture.source, &fixture.view, &fds).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sync_back_copies_only_new_regular_files() {
+        let fixture = macos_fixture();
+        let (view, source) = (&fixture.view, &fixture.source);
+        create_macos_launch_view(source, view, &fixture.fds()).unwrap();
+        let decrypted: HashSet<PathBuf> = ["Game.exe", "GameAssembly.dll"].iter().map(PathBuf::from).collect();
+        std::fs::create_dir_all(view.join("Saved/Config")).unwrap();
+        std::fs::write(view.join("Saved/Config/Engine.ini"), b"[Core]").unwrap();
+        // Volume bookkeeping at the RAM disk root is never copied back.
+        std::fs::create_dir(view.join(".fseventsd")).unwrap();
+        std::fs::write(view.join(".fseventsd/log"), b"x").unwrap();
+        assert_eq!(sync_back(view, source, &decrypted, &fixture.image_sizes()).unwrap(), 1);
+        assert!(source.join("Saved/Config/Engine.ini").is_file());
+        assert_eq!(std::fs::read(source.join("Saved/Config/Engine.ini")).unwrap(), b"[Core]");
+        assert_eq!(std::fs::read(source.join("Game.exe")).unwrap(), b"encrypted exe");
+        assert_eq!(std::fs::read(source.join("GameAssembly.dll")).unwrap(), b"encrypted dll");
+        assert_eq!(std::fs::read(source.join("Data/a.bin")).unwrap(), b"plain data");
+        assert!(!source.join(".fseventsd").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sync_back_keeps_files_the_game_replaced() {
+        let fixture = macos_fixture();
+        let (view, source) = (&fixture.view, &fixture.source);
+        create_macos_launch_view(source, view, &fixture.fds()).unwrap();
+        let decrypted: HashSet<PathBuf> = ["Game.exe", "GameAssembly.dll"].iter().map(PathBuf::from).collect();
+        // An atomic save replaces the symlink with a regular file.
+        std::fs::remove_file(view.join("Data/a.bin")).unwrap();
+        std::fs::write(view.join("Data/a.bin"), b"saved by game").unwrap();
+        assert_eq!(sync_back(view, source, &decrypted, &fixture.image_sizes()).unwrap(), 1);
+        assert_eq!(std::fs::read(source.join("Data/a.bin")).unwrap(), b"saved by game");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sync_back_never_keeps_copies_of_decrypted_images() {
+        let fixture = macos_fixture();
+        let (view, source) = (&fixture.view, &fixture.source);
+        create_macos_launch_view(source, view, &fixture.fds()).unwrap();
+        let decrypted: HashSet<PathBuf> = ["Game.exe", "GameAssembly.dll"].iter().map(PathBuf::from).collect();
+        std::fs::rename(view.join("Game.exe"), view.join("Game.exe.bak")).unwrap();
+        std::fs::create_dir(view.join("Backup")).unwrap();
+        std::fs::copy(view.join("GameAssembly.dll"), view.join("Backup/GameAssembly.dll")).unwrap();
+        std::fs::write(view.join("Saved.ini"), b"[Core]").unwrap();
+        assert_eq!(sync_back(view, source, &decrypted, &fixture.image_sizes()).unwrap(), 1);
+        assert!(!source.join("Game.exe.bak").exists());
+        assert!(!source.join("Backup/GameAssembly.dll").exists());
+        assert!(source.join("Saved.ini").is_file());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sync_back_refuses_symlinked_targets_in_the_package() {
+        let fixture = macos_fixture();
+        let (view, source) = (&fixture.view, &fixture.source);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("victim.ini"), b"outside").unwrap();
+        symlink(outside.path(), source.join("Saved")).unwrap();
+        symlink(outside.path().join("victim.ini"), source.join("Data/user.ini")).unwrap();
+        std::fs::create_dir_all(view.join("Saved")).unwrap();
+        std::fs::write(view.join("Saved/new.ini"), b"game").unwrap();
+        std::fs::create_dir(view.join("Data")).unwrap();
+        std::fs::write(view.join("Data/user.ini"), b"game").unwrap();
+        assert_eq!(sync_back(view, source, &HashSet::new(), &HashSet::new()).unwrap(), 0);
+        assert!(!outside.path().join("new.ini").exists());
+        assert_eq!(std::fs::read(outside.path().join("victim.ini")).unwrap(), b"outside");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_stale_owner_requires_a_dead_numeric_pid() {
+        assert!(is_stale_owner("4242\n", |_| false));
+        assert!(!is_stale_owner("4242", |pid| pid == 4242));
+        assert!(!is_stale_owner("", |_| false));
+        assert!(!is_stale_owner("not a pid", |_| false));
+        assert!(!is_stale_owner("0", |_| false));
+        assert!(!is_stale_owner("-1", |_| false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_attached_mounts_reads_hdiutil_plist() {
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>images</key>
+	<array>
+		<dict>
+			<key>image-path</key>
+			<string>ram://1024</string>
+			<key>system-entities</key>
+			<array>
+				<dict>
+					<key>content-hint</key>
+					<string></string>
+					<key>dev-entry</key>
+					<string>/dev/disk7</string>
+					<key>mount-point</key>
+					<string>/private/var/folders/x/T/.tmpA&amp;B</string>
+				</dict>
+				<dict>
+					<key>dev-entry</key>
+					<string>/dev/disk8</string>
+				</dict>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>"#;
+        assert_eq!(attached_mounts(plist), vec![(
+            String::from("/dev/disk7"),
+            PathBuf::from("/private/var/folders/x/T/.tmpA&B"),
+        )]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_termination_signals_reach_the_cleanup_handler() {
+        let _ = ctrlc::try_set_handler(|| {});
+        for signal in [nix::libc::SIGTERM, nix::libc::SIGHUP, nix::libc::SIGINT] {
+            let mut current: nix::libc::sigaction = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { nix::libc::sigaction(signal, std::ptr::null(), &mut current) }, 0);
+            assert_ne!(current.sa_sigaction, nix::libc::SIG_DFL, "signal {signal} is not handled");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_stop_before_wine_starts_is_remembered_and_honoured_at_spawn() {
+        let interrupt = LaunchInterrupt::default();
+        assert!(!interrupt.stop_requested());
+        // A stop while decrypting: nothing to forward yet, but the request sticks.
+        assert_eq!(interrupt.on_signal(), None);
+        assert!(interrupt.stop_requested());
+        // Wine registered after the request: the caller must stop it at once.
+        assert!(interrupt.wine_started(4242));
+        assert_eq!(interrupt.on_signal(), Some(4242));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_stop_while_wine_runs_is_forwarded_to_wine() {
+        let interrupt = LaunchInterrupt::default();
+        assert!(!interrupt.wine_started(77));
+        assert_eq!(interrupt.on_signal(), Some(77));
+        assert!(interrupt.stop_requested());
     }
 }

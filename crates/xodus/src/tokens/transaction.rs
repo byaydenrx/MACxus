@@ -15,15 +15,24 @@ pub(crate) fn lock_at(root: &Path, wait: Duration) -> io::Result<File> {
     if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
         return Err(io::Error::other("Unsafe credential lock directory"));
     }
-    let fd = unsafe { libc::openat(directory.as_raw_fd(), c"store.lock".as_ptr(),
-        libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK, 0o600) };
-    if fd < 0 { return Err(io::Error::last_os_error()); }
+    let deadline = Instant::now() + wait;
+    let fd = loop {
+        let fd = unsafe { libc::openat(directory.as_raw_fd(), c"store.lock".as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK, 0o600) };
+        if fd >= 0 { break fd; }
+        let error = io::Error::last_os_error();
+        // APFS can answer ENOENT when two processes create the same file at
+        // the same moment. The directory is held open, so trying again is safe.
+        if !cfg!(target_os = "macos") || error.kind() != io::ErrorKind::NotFound || Instant::now() >= deadline {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
     let file = unsafe { File::from_raw_fd(fd) };
     let meta = file.metadata()?;
     if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
         return Err(io::Error::other("Unsafe credential lock file"));
     }
-    let deadline = Instant::now() + wait;
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),

@@ -53,19 +53,34 @@ async fn renewal_lock_at(
     if !dir.is_dir() || dir.uid() != uid || dir.mode() & 0o077 != 0 {
         return Err(std::io::Error::other("Unsafe session lock directory"));
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(root.join("device.lock"))?;
+    let deadline = tokio::time::Instant::now() + wait;
+    let file = loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(root.join("device.lock"))
+        {
+            Ok(file) => break file,
+            // APFS can answer ENOENT when two processes create the same file
+            // at the same moment.
+            Err(error)
+                if cfg!(target_os = "macos")
+                    && error.kind() == std::io::ErrorKind::NotFound
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(WaitDuration::from_millis(1)).await
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let meta = file.metadata()?;
     if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
         return Err(std::io::Error::other("Unsafe session lock"));
     }
-    let deadline = tokio::time::Instant::now() + wait;
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),

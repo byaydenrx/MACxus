@@ -8,6 +8,8 @@ use tokio_util::sync::CancellationToken;
 // A separate safe duplicate avoids borrowing the stream while its request owns
 // &mut UnixStream. It never reads, writes or changes flags, and dies with route.
 pub(super) struct PeerMonitor {
+    // macOS reports a half-close as a hang-up, so only Linux polls this.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fd: Option<OwnedFd>,
     #[cfg(test)]
     polls: std::sync::Arc<std::sync::atomic::AtomicUsize>,

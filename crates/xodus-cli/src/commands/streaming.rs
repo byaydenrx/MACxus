@@ -74,11 +74,11 @@ enum ProgressEvent {
     Paused { paused: bool },
     Completed { success: bool },
     Traffic { id: usize, network: u64, reused: u64 },
-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
     Msixvc2Plan { total: u64, logical: u64 },
-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
     Msixvc2Received(u64),
-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
     Msixvc2Writing,
 }
 
@@ -104,7 +104,7 @@ pub(crate) async fn run_with_new_install(
     control_stdin: bool, selected_content_id: Option<String>, fresh_msixvc2: bool,
 ) -> ExitCode {
     if fresh_msixvc2 && (destination != "." || selected_content_id.is_none() || !progress_json
-        || !cfg!(all(target_os = "linux", feature = "msixvc2-stage"))) {
+        || !cfg!(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))) {
         eprintln!("MSIXVC2 requires a new Store base installation in a private reservation.");
         return ExitCode::FAILURE;
     }
@@ -320,7 +320,7 @@ where
                     if let Some(bar) = bars.get(&id) { bar.inc(delta); }
                     total_progess.inc(delta);
                 }
-                #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
                 ProgressEvent::Msixvc2Plan { .. } | ProgressEvent::Msixvc2Received(_) | ProgressEvent::Msixvc2Writing => {}
                 ProgressEvent::Completed { .. } => break,
             }
@@ -383,7 +383,7 @@ where
     let reader = match crate::msixvc2_metadata::inspect_input(reader, l, timing).await {
         Ok(crate::msixvc2_metadata::Input::Legacy(reader)) => reader,
         Ok(crate::msixvc2_metadata::Input::Msixvc2 { metadata: descriptor, snapshot: _snapshot }) => {
-            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
             if let Some((store, content)) = _fresh_selection {
                 use crate::msixvc2_install::TransferEvent;
                 return match crate::msixvc2_install::stage_store(&_snapshot, &store, content, tokens, async |event| {

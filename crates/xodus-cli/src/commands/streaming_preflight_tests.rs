@@ -221,6 +221,8 @@ fn streaming_ntfs_empty_files_preserve_legacy_checkpoint_and_resume_bytes() {
     let names = [r"tiles\pc\local.json".to_owned(), "BODY.BIN".to_owned()];
     empty_files::materialize(folder.directory(), &segments, &names).unwrap();
     assert_eq!(fs::metadata(path.join("tiles/pc/local.json")).unwrap().len(), 0);
+    // On a case-insensitive disk both names are the same file.
+    #[cfg(not(target_os = "macos"))]
     assert!(!path.join("BODY.BIN").exists());
     assert_eq!(fs::read(path.join("body.bin")).unwrap(), body);
     assert_eq!(fs::read(&journal_path).unwrap(), old_journal);

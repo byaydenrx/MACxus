@@ -11,6 +11,7 @@ pub mod keyring_unlock;
 pub mod licensing;
 pub mod models;
 pub mod secrets;
+pub mod secrets_bundle;
 pub mod tokens;
 
 pub const XBOX_LIVE_PACKAGES_PC: &str = "https://packagespc.xboxlive.com";
