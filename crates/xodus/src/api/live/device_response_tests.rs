@@ -26,7 +26,9 @@ async fn response(status: u16, body: Vec<u8>, chunked: bool) -> Result<DeviceAdd
     let client = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
     let received = client.get(format!("http://{address}/synthetic")).send().await.unwrap();
     let result = device_credential_response(received).await;
-    server.join().unwrap();
+    // Joining on the runtime thread would stop it from closing the socket the
+    // server is still writing to (macOS has smaller loopback buffers).
+    tokio::task::spawn_blocking(move || server.join().unwrap()).await.unwrap();
     result
 }
 

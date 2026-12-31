@@ -7,6 +7,9 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
+/// `dev_t` differs per system (u64 on Linux, i32 on macOS).
+type Device = rustix::fs::Dev;
+
 use rustix::fs::{
     Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, Uid, flock, fstat, fsync, mkdirat,
     openat, renameat_with,
@@ -47,7 +50,7 @@ fn invalid() -> io::Error {
 }
 
 /// Require a real directory on `dev`, owned by `uid` with the given permission bound.
-fn check_dir(fd: BorrowedFd<'_>, dev: u64, uid: Uid, forbidden: Mode) -> io::Result<()> {
+fn check_dir(fd: BorrowedFd<'_>, dev: Device, uid: Uid, forbidden: Mode) -> io::Result<()> {
     let st = fstat(fd).map_err(io::Error::from)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Directory
         || st.st_dev != dev
@@ -81,7 +84,7 @@ fn validate(rel: &str) -> io::Result<Vec<&str>> {
 /// An exclusively created, owner-private staging directory.
 pub(super) struct StageDir {
     fd: OwnedFd,
-    dev: u64,
+    dev: Device,
     uid: Uid,
 }
 

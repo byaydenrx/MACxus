@@ -55,7 +55,7 @@ pub mod opc;
 #[cfg(feature = "opc-verification")]
 mod opc_xml;
 pub mod segment;
-#[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
 pub mod stage;
 
 use std::collections::HashSet;

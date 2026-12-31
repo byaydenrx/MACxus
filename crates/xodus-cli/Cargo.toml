@@ -5,6 +5,7 @@ edition = "2024"
 default-run = "xodus-cli"
 
 [dependencies]
+xodus-service = { path = "../xodus-service", default-features = false }
 xodus = { path = "../xodus", default-features = false }
 xodus-portable-provider = { path = "../xodus-portable-provider" }
 msixvc = { path = "../msixvc" }
@@ -49,3 +50,8 @@ tokio_console = ["dep:console-subscriber"]
 # Forwarded explicitly so the portable build (--no-default-features) cannot pull
 # the legacy desktop D-Bus/X11 keyring back in through xodus defaults.
 linux-keyring = ["xodus/linux-keyring"]
+
+# macOS: SIGTERM/SIGHUP must also reach the handler so the RAM disk launch view
+# (decrypted images) is synced back and detached.
+[target.'cfg(target_os = "macos")'.dependencies]
+ctrlc = { version = "3.5.2", features = ["termination"] }

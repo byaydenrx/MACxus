@@ -1,4 +1,6 @@
 pub static SERVICE_NAME: &str = "Xodus Service";
+/// Account of the single Keychain item that bundles every secret on macOS.
+pub static BUNDLE_ACCOUNT: &str = "macxus-secrets";
 
 pub fn init_secrets() -> Result<(), keyring_core::Error> {
     #[cfg(feature = "key-chain-file")]
@@ -34,7 +36,10 @@ pub fn init_secrets() -> Result<(), keyring_core::Error> {
 
         #[cfg(target_os = "macos")]
         {
-            keyring_core::set_default_store(apple_native_keyring_store::keychain::Store::new()?);
+            // One Keychain item for all secrets: one "Always Allow" per binary
+            // instead of one per item (see secrets_bundle.rs).
+            let keychain = apple_native_keyring_store::keychain::Store::new()?;
+            keyring_core::set_default_store(crate::secrets_bundle::BundledStore::new(keychain, SERVICE_NAME, BUNDLE_ACCOUNT));
         }
 
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]

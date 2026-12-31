@@ -138,7 +138,7 @@ impl State {
                 };
                 return true;
             }
-            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
             ProgressEvent::Msixvc2Plan { total, logical } => {
                 self.phase = "downloading";
                 self.total = Some(total);
@@ -147,12 +147,12 @@ impl State {
                 self.msixvc2_logical_bytes = Some(logical);
                 return true;
             }
-            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
             ProgressEvent::Msixvc2Received(bytes) => {
                 self.completed = self.completed.saturating_add(bytes).min(self.total.unwrap_or(0));
                 self.traffic = Some((self.completed, 0));
             }
-            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
             ProgressEvent::Msixvc2Writing => {
                 self.phase = "finalizing";
                 return true;
@@ -235,7 +235,7 @@ fn emit(state: &State, sequence: u64, rate: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
     #[test]
     fn msixvc2_progress_has_only_verified_payload_totals_and_no_launch_or_pause() {
         let mut state = State::default();

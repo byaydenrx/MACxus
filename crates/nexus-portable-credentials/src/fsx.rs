@@ -34,6 +34,11 @@ fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+#[cfg(target_os = "macos")]
+unsafe fn errno_location() -> *mut libc::c_int { unsafe { libc::__error() } }
+#[cfg(not(target_os = "macos"))]
+unsafe fn errno_location() -> *mut libc::c_int { unsafe { libc::__errno_location() } }
+
 fn errno() -> i32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
@@ -109,7 +114,7 @@ impl Dir {
     /// Create `name` (0700) inside this directory, or accept a validated one.
     pub(crate) fn child_dir(&self, name: &str) -> Result<Dir> {
         let n = cstr(name)?;
-        let rc = unsafe { libc::mkdirat(self.file.as_raw_fd(), n.as_ptr(), DIR_MODE) };
+        let rc = unsafe { libc::mkdirat(self.file.as_raw_fd(), n.as_ptr(), DIR_MODE as libc::mode_t) };
         if rc != 0 {
             let code = errno();
             if code != libc::EEXIST {
@@ -305,7 +310,7 @@ impl Dir {
         loop {
             // Distinguish "end of stream" from "read error": readdir returning
             // NULL is ambiguous, so reset errno first and inspect it on NULL.
-            unsafe { *libc::__errno_location() = 0 };
+            unsafe { *errno_location() = 0 };
             let entry = unsafe { libc::readdir(stream) };
             if entry.is_null() {
                 let code = errno();

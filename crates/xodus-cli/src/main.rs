@@ -12,21 +12,22 @@ mod dlc_view_launch;
 mod license;
 mod license_cache;
 mod installation_state;
-#[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
 mod msixvc2_install;
 mod msixvc2_metadata;
 mod package;
 mod package_plan;
 mod provider;
+mod role;
 #[cfg(feature = "native-webview")]
 mod webview;
 #[cfg(not(feature = "native-webview"))]
 #[path = "webview_stdio.rs"]
 mod webview;
 
-#[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
 const STREAMING_HELP: &str = "Nexus capabilities: update-recovery-v1\nNexus capabilities: msixvc2-fresh-v1";
-#[cfg(not(all(target_os = "linux", feature = "msixvc2-stage")))]
+#[cfg(not(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage")))]
 const STREAMING_HELP: &str = "Nexus capabilities: update-recovery-v1";
 
 #[derive(Subcommand)]
@@ -61,7 +62,7 @@ enum SubCommand {
     },
     #[command(about = "Inspect a local MSIXVC2 descriptor without signing in or extracting files")]
     InspectMsixvc2 { path: std::path::PathBuf },
-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
     #[command(name = "stage-msixvc2", about = "Verify and install MSIXVC2 into a new isolated directory without enabling launch")]
     StageMsixvc2(msixvc2_install::Options),
     #[command(about = "Download msixvc or xsp files fo given game")]
@@ -220,7 +221,7 @@ enum SubCommand {
         destination: String,
         #[arg(long, help = "Content ID explicitly selected from resolve-package for this Store product")]
         selected_content_id: Option<String>,
-        #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
         #[arg(long, requires_all = ["selected_content_id", "progress_json"], help = "Allow MSIXVC2 only for a newly reserved private Store base installation")]
         fresh_msixvc2: bool,
         #[arg(
@@ -362,7 +363,17 @@ fn portable_profile_base() -> std::path::PathBuf {
 fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     if let Some(code) = dlc_view_launch::dispatch() { return code; }
+    // Same binary as xodus-service on macOS; see role.rs.
+    if role::is_service(std::env::current_exe().ok().as_deref()) {
+        return serve();
+    }
     run_main()
+}
+
+#[tokio::main]
+async fn serve() -> ExitCode {
+    xodus_service::serve().await;
+    ExitCode::SUCCESS
 }
 
 fn http_client() -> Option<reqwest::Client> {
@@ -491,7 +502,7 @@ async fn run_main() -> ExitCode {
         },
         None => None,
     };
-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
     if let Some(SubCommand::Streaming { fresh_msixvc2: true, destination, source, .. }) = &args.command {
         if portable.is_none() {
             eprintln!("MSIXVC2 staging requires an explicitly selected portable Store profile.");
@@ -597,7 +608,7 @@ async fn run_main() -> ExitCode {
         ).await;
     }
 
-    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
     if let Some(SubCommand::StageMsixvc2(options)) = &args.command {
         let Some((selection, captured)) = &portable else {
             eprintln!("Select an already signed-in portable Store account with --credential-store portable --profile <id>.");
@@ -732,7 +743,7 @@ async fn run_main() -> ExitCode {
         #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
         SubCommand::KeyringCreate { .. } => unreachable!(),
         SubCommand::ResolvePackage { .. } | SubCommand::InspectMsixvc2 { .. } => unreachable!(),
-        #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
         SubCommand::StageMsixvc2(_) => unreachable!(),
         SubCommand::Download {
             product,
@@ -797,7 +808,7 @@ async fn run_main() -> ExitCode {
             source,
             destination,
             selected_content_id,
-            #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
             fresh_msixvc2,
             progress_json,
             control_stdin,
@@ -807,7 +818,7 @@ async fn run_main() -> ExitCode {
             parallel,
         } => {
             msixvc::bandwidth::set_limit_kib(download_limit_kib);
-            #[cfg(not(all(target_os = "linux", feature = "msixvc2-stage")))]
+            #[cfg(not(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage")))]
             let fresh_msixvc2 = false;
             commands::streaming::run_with_new_install(
                 &client,

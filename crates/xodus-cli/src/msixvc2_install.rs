@@ -13,7 +13,7 @@ use msixvc::msixvc2::{
     opc::RevocationLists,
     stage::{PreparedStage, StageResult},
 };
-use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
+use rustix::fs::{self, AtFlags, Mode, OFlags};
 use uuid::Uuid;
 use xodus::tokens::{AccountRole, TokenManager};
 use zeroize::Zeroizing;
@@ -345,13 +345,7 @@ fn stage_parent(path: &Path, name: &str) -> io::Result<File> {
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let fd = fs::openat2(
-        fs::CWD,
-        path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
-    )?;
+    let fd = open_without_links(path)?;
     let st = fs::fstat(&fd)?;
     if st.st_uid != rustix::process::geteuid().as_raw() || st.st_mode & 0o022 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -363,13 +357,56 @@ fn stage_parent(path: &Path, name: &str) -> io::Result<File> {
     }
 }
 
-fn anonymous_cache(parent: &File) -> io::Result<File> {
+/// Open a directory, refusing a symlink in any part of the path.
+#[cfg(target_os = "linux")]
+fn open_without_links(path: &Path) -> rustix::io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::ResolveFlags;
+    fs::openat2(
+        fs::CWD,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn open_without_links(path: &Path) -> rustix::io::Result<rustix::fd::OwnedFd> {
+    let no_links = OFlags::from_bits_retain(nix::libc::O_NOFOLLOW_ANY as _);
+    fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | no_links,
+        Mode::empty(),
+    )
+}
+
+/// macOS has no O_TMPFILE: create a private file under a random name and take
+/// the name away at once, which leaves the same nameless file.
+#[cfg(target_os = "macos")]
+fn open_unnamed(parent: &File) -> rustix::io::Result<rustix::fd::OwnedFd> {
+    let name = format!(".nexus-cache-{}", Uuid::new_v4());
     let fd = fs::openat(
+        parent,
+        name.as_str(),
+        OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    fs::unlinkat(parent, name.as_str(), AtFlags::empty())?;
+    Ok(fd)
+}
+
+#[cfg(target_os = "linux")]
+fn open_unnamed(parent: &File) -> rustix::io::Result<rustix::fd::OwnedFd> {
+    fs::openat(
         parent,
         ".",
         OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC | OFlags::EXCL,
         Mode::RUSR | Mode::WUSR,
-    )?;
+    )
+}
+
+fn anonymous_cache(parent: &File) -> io::Result<File> {
+    let fd = open_unnamed(parent)?;
     let st = fs::fstat(&fd)?;
     if fs::FileType::from_raw_mode(st.st_mode) != fs::FileType::RegularFile
         || st.st_nlink != 0

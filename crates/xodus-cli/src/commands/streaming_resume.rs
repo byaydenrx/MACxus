@@ -777,6 +777,8 @@ mod tests {
         }
     }
 
+    // The path is longer than PATH_MAX on macOS (1024).
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn streaming_resume_keeps_legacy_paths_with_long_json_encodings() {
         let root = tempfile::tempdir().unwrap();
