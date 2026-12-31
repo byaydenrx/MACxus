@@ -18,6 +18,8 @@ pub mod game_version;
 mod wingdk_chunks;
 #[cfg(unix)]
 pub mod run;
+#[cfg(target_os = "macos")]
+pub mod hosted;
 pub mod splicense;
 pub mod streaming;
 

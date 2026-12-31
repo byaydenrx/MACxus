@@ -274,6 +274,15 @@ enum SubCommand {
             help = "Launch on the stored offline license without contacting Microsoft (the launcher sets this once it finds Microsoft unreachable)"
         )]
         offline: bool,
+        #[cfg(target_os = "macos")]
+        #[arg(long, help = "Run the account service and its loopback bridge for as long as the game runs")]
+        account_service: bool,
+        #[cfg(target_os = "macos")]
+        #[arg(long, help = "The prefix's wineserver; the launch then lasts until its last program ends")]
+        wine_server: Option<std::path::PathBuf>,
+        #[cfg(target_os = "macos")]
+        #[arg(last = true, help = "Arguments for the game")]
+        game_arguments: Vec<String>,
     },
     #[command(about = "Generate or decrypt base64-encoded CLEP challenge data")]
     Clep {
@@ -635,11 +644,10 @@ async fn run_main() -> ExitCode {
         return commands::library::run_read_only(selection, &captured.profile_root, *json, market.clone(), scope).await;
     }
     if let Some(SubCommand::GameVersion { json, product, installed_version }) = &args.command {
-        let Some((selection, captured)) = &portable else {
-            eprintln!("NEXUS_GAME_VERSION_DIAGNOSTIC_V1 portable-profile-required");
-            return ExitCode::FAILURE;
-        };
-        return commands::game_version::run(selection, &captured.profile_root, product, installed_version, *json).await;
+        // Without a portable profile the system keychain answers, further down.
+        if let Some((selection, captured)) = &portable {
+            return commands::game_version::run(selection, &captured.profile_root, product, installed_version, *json).await;
+        }
     }
 
     // Bound connection setup, not the duration of actual game downloads.
@@ -774,7 +782,9 @@ async fn run_main() -> ExitCode {
             let scope = commands::library::Scope::new(&product_ids, include_pc_game_pass);
             commands::library::run(&tokens, json, market, scope).await
         }
-        SubCommand::GameVersion { .. } | SubCommand::SavedPlayers { .. } => ExitCode::FAILURE, // Early portable-only arms.
+        SubCommand::GameVersion { json, product, installed_version } =>
+            commands::game_version::run_with_tokens(&tokens, &client, &product, &installed_version, json).await,
+        SubCommand::SavedPlayers { .. } => ExitCode::FAILURE, // Early portable-only arm.
         SubCommand::SavedAccounts { json, use_account, forget, enable } => {
             let changed=if enable {tokens.enable_saved_accounts()} else if let Some(name)=use_account {tokens.activate_saved_account(&name)} else if let Some(name)=forget {tokens.forget_saved_account(&name)} else {Ok(())};
             if let Err(error)=changed {error.report();return ExitCode::FAILURE;}
@@ -851,7 +861,17 @@ async fn run_main() -> ExitCode {
             market,
             license_cache,
             offline,
+            #[cfg(target_os = "macos")]
+            account_service,
+            #[cfg(target_os = "macos")]
+            wine_server,
+            #[cfg(target_os = "macos")]
+            game_arguments,
         } => {
+            #[cfg(target_os = "macos")]
+            let host = commands::run::HostOptions { account_service, wine_server, game_arguments };
+            #[cfg(not(target_os = "macos"))]
+            let host = commands::run::HostOptions::default();
             commands::run::run(
                 &client,
                 &tokens,
@@ -864,6 +884,7 @@ async fn run_main() -> ExitCode {
                 license_cache,
                 offline,
                 captured_provider.as_ref(),
+                host,
             )
             .await
         }

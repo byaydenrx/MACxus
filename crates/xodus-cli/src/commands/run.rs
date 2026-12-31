@@ -22,6 +22,18 @@ use xodus::tokens::TokenManager;
 
 use crate::license::get_license;
 
+/// Extra behaviour a macOS launcher asks `run` for (see hosted.rs). The default
+/// is upstream's.
+#[derive(Clone, Debug, Default)]
+pub struct HostOptions {
+    /// Start `xodus-service` beside the game and connect the game to it.
+    pub account_service: bool,
+    /// The prefix's wineserver: the launch lasts until its last program ends.
+    pub wine_server: Option<PathBuf>,
+    /// Arguments for the game itself.
+    pub game_arguments: Vec<String>,
+}
+
 const PLAYFAB_RELYING_PARTY: &str = "http://playfab.xboxlive.com/";
 
 async fn playfab_auth_header(client: &reqwest::Client, tokens: &TokenManager) -> Option<String> {
@@ -1161,9 +1173,12 @@ pub async fn run(
     // child so a descendant service inherits exactly the selection the user made,
     // never a stale ambient one and never an implicit legacy fallback.
     provider: Option<&crate::provider::CapturedProvider>,
+    host: HostOptions,
 ) -> ExitCode {
     #[cfg(target_os = "macos")]
     sweep_stale_ram_disks().await;
+    #[cfg(not(target_os = "macos"))]
+    let _ = host;
 
     let mut lfiles: HashMap<String, SegmentFile> = HashMap::new();
 
@@ -1433,7 +1448,9 @@ pub async fn run(
     #[cfg(target_os = "macos")]
     let mut command = Command::new(std::fs::canonicalize(&wine).unwrap_or_else(|_| PathBuf::from(&wine)));
     #[cfg(target_os = "macos")]
-    command.arg(format!("Z:{}", stub_path.to_string_lossy().replace('/', "\\")));
+    command
+        .arg(format!("Z:{}", stub_path.to_string_lossy().replace('/', "\\")))
+        .args(&host.game_arguments);
     #[cfg(target_os = "macos")]
     if let Some(directory) = stub_path.parent() {
         command.current_dir(directory);
@@ -1503,9 +1520,28 @@ pub async fn run(
         }
     }
 
+    // An offline launch has nobody to ask, and the runtime uses its cached identity.
+    #[cfg(target_os = "macos")]
+    let service = if host.account_service && !offline {
+        match super::hosted::AccountService::start().await {
+            Ok(service) => {
+                service.configure(&mut command);
+                Some(service)
+            }
+            Err(error) => {
+                eprintln!("failed to prepare launch: {error}");
+                drop(command);
+                drop(mount_workspace);
+                cleanup().await;
+                return ExitCode::FAILURE;
+            }
+        }
+    } else { None };
+
     #[cfg(target_os = "macos")]
     if interrupt.stop_requested() {
         log_err!("launch stopped before the game started");
+        if let Some(service) = service { service.stop().await; }
         keep_game_files(&view_root, &out_absolute, &decrypted, &image_sizes);
         cleanup().await;
         return ExitCode::from(STOPPED_BEFORE_LAUNCH);
@@ -1533,6 +1569,8 @@ pub async fn run(
             #[cfg(not(target_os = "macos"))]
             drop(launch_mirror);
             #[cfg(target_os = "macos")]
+            if let Some(service) = service { service.stop().await; }
+            #[cfg(target_os = "macos")]
             keep_game_files(&view_root, &out_absolute, &decrypted, &image_sizes);
             cleanup().await;
             return ExitCode::FAILURE;
@@ -1555,6 +1593,13 @@ pub async fn run(
     }
 
     let status = wn.wait().await.unwrap();
+    #[cfg(target_os = "macos")]
+    if let Some(server) = &host.wine_server {
+        super::hosted::wait_for_prefix(server, || interrupt.stop_requested()).await;
+    }
+    // Saves are uploaded through the service, so it goes last.
+    #[cfg(target_os = "macos")]
+    if let Some(service) = service { service.stop().await; }
 
     #[cfg(not(target_os = "macos"))]
     let _ = std::fs::remove_file(&stub_path);
@@ -1674,8 +1719,15 @@ mod tests {
         assert_eq!(sweep_stale_launch_views(root.path()), 0);
         child.stdin.take().unwrap().write_all(b"done\n").unwrap();
         assert!(child.wait().unwrap().success());
-        assert_eq!(sweep_stale_launch_views(root.path()), 1);
-        assert!(!path.exists() && !launch_view_lock_path(&path).exists());
+        // A program another test starts at this moment holds a copy of every
+        // descriptor between fork and exec, the lock's included.
+        let swept = (0..100).any(|_| {
+            sweep_stale_launch_views(root.path()) == 1 || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                false
+            }
+        });
+        assert!(swept && !path.exists() && !launch_view_lock_path(&path).exists());
     }
 
     #[test]
