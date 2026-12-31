@@ -95,6 +95,16 @@ pub async fn serve() {
             .expect("Failure to handle ctrl_c");
         trigger.cancel();
     });
+    // A parent that hosts the service keeps this pipe open. It closes when the
+    // parent ends for any reason, so no service is left behind. A plain thread:
+    // a blocked read on tokio's stdin would keep the runtime from ending.
+    if std::env::var_os("XODUS_EXIT_WITH_PARENT").is_some() {
+        let parent = cancellation.clone();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            parent.cancel();
+        });
+    }
     {
         let listener = UnixListener::bind(&socket_path).expect("Unable to bind to socket");
         let mode = 0o600;

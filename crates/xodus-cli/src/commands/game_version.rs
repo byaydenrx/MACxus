@@ -37,3 +37,26 @@ pub async fn run(selection: &ProviderSelection, root: &Path, product: &str, inst
         _ => { eprintln!("NEXUS_GAME_VERSION_DIAGNOSTIC_V1 timeout"); ExitCode::FAILURE }
     }
 }
+
+/// The same question with the sign-in kept in the system keychain.
+pub async fn run_with_tokens(
+    tokens: &xodus::tokens::TokenManager, client: &reqwest::Client, product: &str, installed: &str, json_output: bool,
+) -> ExitCode {
+    if !json_output || store_update::validate(product, installed).is_err() {
+        return ExitCode::FAILURE;
+    }
+    let query = async {
+        let (_, device, user, snapshot) = super::session::prepare_license(tokens, client).await?;
+        store_update::latest(client, product, installed, device, user, ||
+            tokens.validate_user_token_snapshot(&snapshot).is_ok())
+            .await.map_err(|error| error.stage)
+    };
+    match tokio::time::timeout(Duration::from_secs(45), query).await {
+        Ok(Ok(latest)) => {
+            println!("{}", json!({"schema":1,"productId":product,"installedVersion":installed,"latestVersion":latest}));
+            ExitCode::SUCCESS
+        }
+        Ok(Err(stage)) => { eprintln!("NEXUS_GAME_VERSION_DIAGNOSTIC_V1 {stage}"); ExitCode::FAILURE }
+        Err(_) => { eprintln!("NEXUS_GAME_VERSION_DIAGNOSTIC_V1 timeout"); ExitCode::FAILURE }
+    }
+}
