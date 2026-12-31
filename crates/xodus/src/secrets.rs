@@ -2,6 +2,23 @@ pub static SERVICE_NAME: &str = "Xodus Service";
 /// Account of the single Keychain item that bundles every secret on macOS.
 pub static BUNDLE_ACCOUNT: &str = "macxus-secrets";
 
+/// The Keychain service this process uses. A launcher that hosts its own copy
+/// of the backend sets `NEXUS_KEYCHAIN_SERVICE`, so it never reads, moves or
+/// deletes the sign-in of another Xodus app on the same Mac.
+pub fn service_name() -> String {
+    #[cfg(target_os = "macos")]
+    if let Ok(name) = std::env::var("NEXUS_KEYCHAIN_SERVICE") && valid_service(&name) {
+        return name;
+    }
+    SERVICE_NAME.to_owned()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn valid_service(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'-' | b'_'))
+}
+
 pub fn init_secrets() -> Result<(), keyring_core::Error> {
     #[cfg(feature = "key-chain-file")]
     {
@@ -39,7 +56,7 @@ pub fn init_secrets() -> Result<(), keyring_core::Error> {
             // One Keychain item for all secrets: one "Always Allow" per binary
             // instead of one per item (see secrets_bundle.rs).
             let keychain = apple_native_keyring_store::keychain::Store::new()?;
-            keyring_core::set_default_store(crate::secrets_bundle::BundledStore::new(keychain, SERVICE_NAME, BUNDLE_ACCOUNT));
+            keyring_core::set_default_store(crate::secrets_bundle::BundledStore::new(keychain, &service_name(), BUNDLE_ACCOUNT));
         }
 
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -74,7 +91,7 @@ fn activate_desktop_keyring() {
 }
 
 pub fn get_entry(user: &str) -> Result<keyring_core::Entry, keyring_core::Error> {
-    keyring_core::Entry::new(SERVICE_NAME, user)
+    keyring_core::Entry::new(&service_name(), user)
 }
 
 pub fn destroy_secrets() {
@@ -88,4 +105,15 @@ fn secrets_backing_file() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join(".xodus-keyring.ron")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn keychain_service_names_are_plain_text() {
+        assert!(super::valid_service("Marble Xbox"));
+        for bad in ["", "a\0b", "a/b", &"x".repeat(65)] {
+            assert!(!super::valid_service(bad));
+        }
+    }
 }
