@@ -16,20 +16,32 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Select source checks for this exact checkout
+        id: mode
+        run: python3 -I .github/source_mode.py
+      - run: python3 -IB -m unittest discover -s .github -p test_source_mode.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - name: Check source and release contracts
-        run: node scripts/ci/source-check-plan.mjs --run-contracts full
+        env:
+          SOURCE_CHECK_MODE: ${{ steps.mode.outputs.mode }}
+        run: node scripts/ci/source-check-plan.mjs --run-contracts "$SOURCE_CHECK_MODE"
       - name: Read pinned Rust version
+        if: steps.mode.outputs.mode == 'full'
         run: echo "BACKEND_RUST=$(node -p 'require("./build-config.json").rust')" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.mode.outputs.mode == 'full'
         with:
           toolchain: ${{ env.BACKEND_RUST }}
       - name: Install native test libraries
+        if: steps.mode.outputs.mode == 'full'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev protobuf-compiler libdbus-1-dev dbus-daemon libglib2.0-0 tar xz-utils
       - uses: Swatinem/rust-cache@v2
-      - name: Run account-free native regression tests
+        if: steps.mode.outputs.mode == 'full'
+      # Run account-free native regression tests.
+      - name: Full source ${{ github.ref }} ${{ github.base_ref }} ${{ github.sha }}
+        if: steps.mode.outputs.mode == 'full'
         run: node scripts/test-backend.mjs

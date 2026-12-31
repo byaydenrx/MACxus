@@ -1,5 +1,5 @@
 // Run the noncompiling contracts and record whether the workflow also runs
-// native regressions. Ordinary CI uses the full plan, independent of Git text.
+// native regressions. The CI event and verified tree select the plan, never Git text.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
@@ -89,7 +89,7 @@ export function planSummary(plan) {
   for (const file of plan.contracts) lines.push('  selected ' + file);
   if (plan.mode === 'source-only') {
     lines.push('Native regression NOT run and NOT passed: ' + plan.skippedNative.join(', '));
-    lines.push('This local source-only plan runs no account-free cargo regression tests.');
+    lines.push('This source-only plan runs no account-free cargo regression tests.');
     lines.push('Native regression coverage remains unverified by this run.');
   } else {
     lines.push('Native regression selected for the following step: ' + plan.nativeRegression);

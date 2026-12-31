@@ -99,15 +99,20 @@ test('unknown modes and unsafe contract paths are rejected before running tests'
   for(const file of await independentContractFiles())assert.equal(assertContractPath(file),file);
 });
 
-test('ordinary CI always runs source and account-free native checks, never packages',async()=>{
+test('all PRs run contracts; only full source runs native checks, never packaging',async()=>{
   const workflow=await fs.readFile(workflowPath,'utf8');
   assert.deepEqual([...MODES],['full','source-only']);
   assert.match(workflow,/pull_request:\n    branches: \[develop, main\]/);
   assert.match(workflow,/push:\n    branches: \[main\]\npermissions:/);
   assert.ok(workflow.includes("cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}"));
-  assert.match(workflow,/node scripts\/ci\/source-check-plan\.mjs --run-contracts full/);
-  assert.match(workflow,/node scripts\/test-backend\.mjs/);
-  assert.doesNotMatch(workflow,/\bif:|github\.event|GITHUB_EVENT|\[source-only\]|\[skip ci\]|--detect-mode|scripts\/build-backend\.mjs|upload-artifact/);
+  assert.match(workflow,/id: mode\n        run: python3 -I \.github\/source_mode\.py/);
+  assert.match(workflow,/SOURCE_CHECK_MODE: \$\{\{ steps.mode.outputs.mode \}\}\n        run: node scripts\/ci\/source-check-plan\.mjs --run-contracts "\$SOURCE_CHECK_MODE"/);
+  const steps=workflow.split(/^      - /m);
+  assert.equal(steps.filter(s=>s.includes('if:')).length,5);
+  for(const name of ['Read pinned Rust','rust-toolchain','Install native','rust-cache','node scripts/test-backend.mjs'])
+    assert.ok(steps.find(s=>s.includes(name))?.includes("if: steps.mode.outputs.mode == 'full'"),name);
+  assert.match(workflow,/Full source \$\{\{ github.ref \}\} \$\{\{ github.base_ref \}\} \$\{\{ github.sha \}\}/);
+  assert.doesNotMatch(workflow,/github\.event|GITHUB_EVENT|\[source-only\]|\[skip ci\]|--detect-mode|scripts\/build-backend\.mjs|upload-artifact/);
   const unsupported=spawnSync(process.execPath,[modulePath,'--detect-mode'],{cwd:repository,encoding:'utf8'});
   assert.notEqual(unsupported.status,0);
   assert.equal(unsupported.stdout,'');
