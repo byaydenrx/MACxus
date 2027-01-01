@@ -24,22 +24,31 @@ pub(crate) struct DlcViewHost {
     child: Child,
 }
 
-fn launch_roots() -> Vec<PathBuf> {
-    let Some(value) = std::env::var_os("XODUS_CONTENT_ROOTS") else { return Vec::new() };
-    let Some(value) = value.to_str().filter(|s| s.len() <= 32768) else { return Vec::new() };
-    value.split(';').take(64).filter_map(|root| {
-        let unix = root.strip_prefix("Z:").or_else(|| root.strip_prefix("z:"))?.replace('\\', "/");
-        let path = PathBuf::from(unix);
-        if !path.is_absolute() || !path.is_dir() { return None }
-        let canonical = std::fs::canonicalize(&path).ok()?;
-        (canonical == path && canonical.parent().is_some()).then_some(canonical)
+const MAX_ROOTS: usize = 128;
+
+fn launch_roots(value: &std::ffi::OsStr) -> io::Result<Vec<PathBuf>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Invalid DLC roots");
+    // Same UTF-16 budget as GetEnvironmentVariableW, including the final NUL.
+    let value = value.to_str().filter(|s| s.encode_utf16().count() < 32768).ok_or_else(invalid)?;
+    if value.split(';').count() > MAX_ROOTS { return Err(invalid()); }
+    value.split(';').map(|root| {
+        // XGR must also open the separator and layout_<guid>.xml in MAX_PATH.
+        if root.encode_utf16().count() + 1 + 47 >= 260 { return Err(invalid()); }
+        let unix = root.strip_prefix("Z:").or_else(|| root.strip_prefix("z:")).ok_or_else(invalid)?;
+        if unix.contains(':') || unix.chars().any(char::is_control) { return Err(invalid()); }
+        let path = PathBuf::from(unix.replace('\\', "/"));
+        if !path.is_absolute() || !path.is_dir() || path.parent().is_none() || std::fs::canonicalize(&path)?.as_os_str() != path.as_os_str() {
+            return Err(invalid());
+        }
+        Ok(path)
     }).collect()
 }
 
 impl DlcViewHost {
     pub(crate) async fn start(workspace: &Path, inherit_lock: impl FnOnce(&mut std::process::Command) -> io::Result<()>) -> io::Result<Option<Self>> {
-        let roots = launch_roots();
-        if roots.is_empty() || !Path::new("/dev/fuse").exists() { return Ok(None) }
+        let Some(value) = std::env::var_os("XODUS_CONTENT_ROOTS") else { return Ok(None) };
+        let roots = launch_roots(&value)?;
+        if !Path::new("/dev/fuse").exists() { return Ok(None) }
         // The launcher deliberately provides no PATH. Select only a system
         // helper and don't propagate credential/token environment to the child.
         let Some(fusermount) = ["/usr/bin/fusermount3", "/bin/fusermount3", "/usr/bin/fusermount", "/bin/fusermount"]
@@ -86,12 +95,19 @@ impl DlcViewHost {
 
 pub(crate) fn dispatch() -> Option<ExitCode> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new(HOST_ARG)) { return None; }
+    let first = args.next()?;
+    // Account-free capability query. This describes the parser, not the
+    // availability of FUSE or the caller's right to mount any package.
+    if first == "--dlc-view-capability" && args.len() == 0 {
+        println!("xpackage-content-roots-v2");
+        return Some(ExitCode::SUCCESS);
+    }
+    if first != HOST_ARG { return None; }
     let workspace = args.next().map(PathBuf::from);
     let socket = args.next().map(PathBuf::from);
-    let roots: Vec<PathBuf> = args.take(65).map(PathBuf::from).collect();
+    let roots: Vec<PathBuf> = args.take(MAX_ROOTS + 1).map(PathBuf::from).collect();
     let (Some(workspace), Some(socket)) = (workspace, socket) else { return Some(ExitCode::FAILURE) };
-    if roots.is_empty() || roots.len() > 64 { return Some(ExitCode::FAILURE); }
+    if roots.is_empty() || roots.len() > MAX_ROOTS { return Some(ExitCode::FAILURE); }
     let Some(key) = std::env::var(HOST_KEY_ENV).ok().and_then(|s| <[u8; 64]>::try_from(s.into_bytes()).ok())
         else { return Some(ExitCode::FAILURE) };
     if !key.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) { return Some(ExitCode::FAILURE); }
@@ -108,4 +124,38 @@ pub(crate) fn dispatch() -> Option<ExitCode> {
         Ok(_) => ExitCode::SUCCESS,
         Err(err) => { eprintln!("DLC projection helper: {err}"); ExitCode::FAILURE }
     })
+}
+
+#[test]
+fn dlc_view_launch_preserves_every_root_or_fails_as_a_unit() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let mut roots = Vec::new();
+    for n in 1..=129 {
+        let path = base.join(format!("{}-{n}", "界".repeat(75)));
+        std::fs::create_dir(&path).unwrap();
+        roots.push(format!("Z:{}", path.to_str().unwrap().replace('/', "\\")));
+        if matches!(n, 63 | 64 | 65 | 128) {
+            let parsed = launch_roots(roots.join(";").as_ref()).unwrap();
+            assert_eq!(parsed.len(), n);
+            assert_eq!(parsed.last(), Some(&path));
+        }
+    }
+    assert!(launch_roots(roots.join(";").as_ref()).is_err());
+    let remaining = 211 - 3 - base.to_str().unwrap().encode_utf16().count();
+    for extra in [0, 1] {
+        let path = base.join(format!("🦀{}", "p".repeat(remaining + extra - 2)));
+        std::fs::create_dir(&path).unwrap();
+        let encoded = format!("Z:{}", path.to_str().unwrap().replace('/', "\\"));
+        assert_eq!(launch_roots(encoded.as_ref()).is_ok(), extra == 0);
+    }
+    for bad in ["", "relative", "Z:\\", "Z:\\missing"] {
+        assert!(launch_roots(format!("{};{bad}", roots[0]).as_ref()).is_err());
+    }
+    for bad in ["a:b", "a\nb"] {
+        let path = base.join(bad);
+        std::fs::create_dir(&path).unwrap();
+        assert!(launch_roots(format!("{};Z:{}", roots[0], path.display()).as_ref()).is_err());
+    }
+    assert!(launch_roots(format!("{}\\.", roots[0]).as_ref()).is_err());
 }
