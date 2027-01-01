@@ -1,10 +1,10 @@
 #!/bin/zsh
 # Builds what Marble needs for Xbox games, from pinned sources, into marble/out:
-#   xodus-cli and xodus-service (nexus-backend 0.2.24 for Apple Silicon), and eight Windows files for the bottle.
+#   xodus-cli and xodus-service (nexus-backend 0.2.24 for Apple Silicon), and nine Windows files for the bottle.
 # Needs: git, rustup's cargo, protobuf, cmake, autoconf, bison, and mingw-w64 (brew install protobuf cmake autoconf bison mingw-w64).
 # WORK=<folder> keeps the sources somewhere else than marble/work.
 set -eu
-here="${0:A:h}"; work="${WORK:-$here/work}"; out="$here/out"; version=0.2.24-mac.4
+here="${0:A:h}"; work="${WORK:-$here/work}"; out="$here/out"; version=0.2.24-mac.5
 export PATH="/opt/homebrew/opt/bison/bin:$PATH"
 mkdir -p "$work"; cd "$work"
 
@@ -39,7 +39,7 @@ wine() {
   ( cd nexus-wine; [[ -f configure ]] || { tools/make_requests; tools/make_specfiles; dlls/winevulkan/make_vulkan; autoreconf -f } )
   mkdir -p build-wine; cd build-wine
   [[ -f Makefile ]] || ../nexus-wine/configure --enable-archs=x86_64 --disable-tests --without-x --without-freetype --without-gstreamer --without-vulkan --without-sdl --without-gnutls --without-cups
-  for name in winhttp windows.web twinapi.appcore gamingtcui gameinput xinput1_3; do make -j 4 dlls/$name/x86_64-windows/$name.dll; done
+  for name in winhttp windows.web twinapi.appcore gamingtcui gameinput xinput1_3 windows.ui.core.textinput; do make -j 4 dlls/$name/x86_64-windows/$name.dll; done
 }
 ( backend ) > backend.log 2>&1 & b=$!
 ( windows ) > windows.log 2>&1 & w=$!
@@ -50,13 +50,13 @@ wait $v || { tail -20 wine.log; exit 1 }
 
 rm -rf "$out"; mkdir -p "$out/licenses"
 cp nexus-backend/target/rel/release/xodus-cli "$out/"
-for dll in build-xgr/bin/xgameruntime.dll build-nghttp2/lib/libnghttp2.dll build-wine/dlls/{winhttp/x86_64-windows/winhttp,windows.web/x86_64-windows/windows.web,twinapi.appcore/x86_64-windows/twinapi.appcore,gamingtcui/x86_64-windows/gamingtcui,gameinput/x86_64-windows/gameinput}.dll; do
+for dll in build-xgr/bin/xgameruntime.dll build-nghttp2/lib/libnghttp2.dll build-wine/dlls/{winhttp/x86_64-windows/winhttp,windows.web/x86_64-windows/windows.web,twinapi.appcore/x86_64-windows/twinapi.appcore,gamingtcui/x86_64-windows/gamingtcui,gameinput/x86_64-windows/gameinput,windows.ui.core.textinput/x86_64-windows/windows.ui.core.textinput}.dll; do
   x86_64-w64-mingw32-strip -o "$out/${dll:t}" $dll
 done
 # GameInput's controller part. Under its own name, because the engine's xinput1_3 has to stay for the games that use it themselves.
 x86_64-w64-mingw32-strip -o "$out/gameinputpads.dll" build-wine/dlls/xinput1_3/x86_64-windows/xinput1_3.dll
 # Wine skips a file in system32 that says it is Wine's own, and uses the one that came with the engine. So these must not say so.
-for dll in winhttp windows.web twinapi.appcore gamingtcui gameinput gameinputpads; do
+for dll in winhttp windows.web twinapi.appcore gamingtcui gameinput gameinputpads windows.ui.core.textinput; do
   [[ "$(dd if="$out/$dll.dll" bs=1 skip=64 count=16 2>/dev/null)" == "Wine builtin DLL" ]] && dd if=/dev/zero of="$out/$dll.dll" bs=1 seek=64 count=32 conv=notrunc 2>/dev/null
 done
 if command grep -l "Wine builtin DLL" "$out"/*.dll; then print "The files above would be ignored by Wine."; exit 1; fi

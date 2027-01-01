@@ -1430,6 +1430,113 @@ index a4b721e..f1ff335 100644
  extern IActivationFactory *data_transfer_manager_statics_factory;
  
  #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+diff --git a/dlls/windows.ui.core.textinput/inputview.c b/dlls/windows.ui.core.textinput/inputview.c
+index 9d1e87f..b0180cb 100644
+--- a/dlls/windows.ui.core.textinput/inputview.c
++++ b/dlls/windows.ui.core.textinput/inputview.c
+@@ -129,7 +129,7 @@ static HRESULT WINAPI core_input_view_remove_OcclusionsChanged(ICoreInputView *i
+                                                                EventRegistrationToken token)
+ {
+     FIXME("iface %p, token %I64x stub!\n", iface, token.value);
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI core_input_view_GetCoreInputViewOcclusions(ICoreInputView *iface,
+@@ -187,6 +187,20 @@ static const struct ICoreInputViewVtbl core_input_view_vtbl =
+     core_input_view_TryHidePrimaryView,
+ };
+ 
++static HRESULT primary_view_event_add(const void *handler, EventRegistrationToken *token)
++{
++    static DECLSPEC_ALIGN(8) LONG64 next_token;
++
++    if (!token) return E_POINTER;
++    token->value = 0;
++    if (!handler) return E_INVALIDARG;
++
++    /* No primary view visibility notifications are generated yet. Accept
++     * subscriptions without retaining or invoking their delegates. */
++    token->value = InterlockedIncrement64(&next_token);
++    return S_OK;
++}
++
+ DEFINE_IINSPECTABLE(core_input_view2, ICoreInputView2, struct core_input_view, ICoreInputView_iface)
+ 
+ static HRESULT WINAPI core_input_view2_add_XYFocusTransferringFromPrimaryView(ICoreInputView2 *iface,
+@@ -194,14 +208,14 @@ static HRESULT WINAPI core_input_view2_add_XYFocusTransferringFromPrimaryView(IC
+                                                                               EventRegistrationToken *token)
+ {
+     FIXME("iface %p, handler %p, token %p stub!\n", iface, handler, token);
+-    return E_NOTIMPL;
++    return primary_view_event_add(handler, token);
+ }
+ 
+ static HRESULT WINAPI core_input_view2_remove_XYFocusTransferringFromPrimaryView(ICoreInputView2 *iface,
+                                                                                  EventRegistrationToken token)
+ {
+     FIXME("iface %p, token %I64x stub!\n", iface, token.value);
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI core_input_view2_add_XYFocusTransferredToPrimaryView(ICoreInputView2 *iface,
+@@ -209,14 +223,14 @@ static HRESULT WINAPI core_input_view2_add_XYFocusTransferredToPrimaryView(ICore
+                                                                            EventRegistrationToken *token)
+ {
+     FIXME("iface %p, handler %p, token %p stub!\n", iface, handler, token);
+-    return E_NOTIMPL;
++    return primary_view_event_add(handler, token);
+ }
+ 
+ static HRESULT WINAPI core_input_view2_remove_XYFocusTransferredToPrimaryView(ICoreInputView2 *iface,
+                                                                               EventRegistrationToken token)
+ {
+     FIXME("iface %p, token %I64x stub!\n", iface, token.value);
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI core_input_view2_TryTransferXYFocusToPrimaryView(ICoreInputView2 *iface,
+@@ -226,7 +240,8 @@ static HRESULT WINAPI core_input_view2_TryTransferXYFocusToPrimaryView(ICoreInpu
+ {
+     FIXME("iface %p, origin (%f,%f %fx%f), direction %d, result %p stub!\n", iface, origin.X,
+           origin.Y, origin.Width, origin.Height, direction, result);
+-    return E_NOTIMPL;
++    if (result) *result = FALSE;
++    return S_OK;
+ }
+ 
+ static const struct ICoreInputView2Vtbl core_input_view2_vtbl =
+@@ -251,6 +266,7 @@ DEFINE_IINSPECTABLE(core_input_view3, ICoreInputView3, struct core_input_view, I
+ static HRESULT WINAPI core_input_view3_TryShow(ICoreInputView3 *iface, boolean *result)
+ {
+     FIXME("iface %p, result %p stub!\n", iface, result);
++    if (result) *result = TRUE;
+     return S_OK;
+ }
+ 
+@@ -287,20 +303,6 @@ static const struct ICoreInputView3Vtbl core_input_view3_vtbl =
+ 
+ DEFINE_IINSPECTABLE(core_input_view4, ICoreInputView4, struct core_input_view, ICoreInputView_iface)
+ 
+-static HRESULT primary_view_event_add(const void *handler, EventRegistrationToken *token)
+-{
+-    static DECLSPEC_ALIGN(8) LONG64 next_token;
+-
+-    if (!token) return E_POINTER;
+-    token->value = 0;
+-    if (!handler) return E_INVALIDARG;
+-
+-    /* No primary view visibility notifications are generated yet. Accept
+-     * subscriptions without retaining or invoking their delegates. */
+-    token->value = InterlockedIncrement64(&next_token);
+-    return S_OK;
+-}
+-
+ static HRESULT WINAPI core_input_view4_add_PrimaryViewShowing(ICoreInputView4 *iface,
+                                                               ITypedEventHandler_CoreInputView_CoreInputViewShowingEventArgs *handler,
+                                                               EventRegistrationToken *token)
 diff --git a/include/winbase.h b/include/winbase.h
 index 3b22871..6c8c10d 100644
 --- a/include/winbase.h
