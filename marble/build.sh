@@ -4,7 +4,7 @@
 # Needs: git, rustup's cargo, protobuf, cmake, autoconf, bison, and mingw-w64 (brew install protobuf cmake autoconf bison mingw-w64).
 # WORK=<folder> keeps the sources somewhere else than marble/work.
 set -eu
-here="${0:A:h}"; work="${WORK:-$here/work}"; out="$here/out"; version=0.2.24-mac.1
+here="${0:A:h}"; work="${WORK:-$here/work}"; out="$here/out"; version=0.2.24-mac.2
 export PATH="/opt/homebrew/opt/bison/bin:$PATH"
 mkdir -p "$work"; cd "$work"
 
@@ -53,6 +53,11 @@ cp nexus-backend/target/rel/release/xodus-cli "$out/"
 for dll in build-xgr/bin/xgameruntime.dll build-nghttp2/lib/libnghttp2.dll build-wine/dlls/{winhttp/x86_64-windows/winhttp,windows.web/x86_64-windows/windows.web,twinapi.appcore/x86_64-windows/twinapi.appcore,gamingtcui/x86_64-windows/gamingtcui}.dll; do
   x86_64-w64-mingw32-strip -o "$out/${dll:t}" $dll
 done
+# Wine skips a file in system32 that says it is Wine's own, and uses the one that came with the engine. So these must not say so.
+for dll in winhttp windows.web twinapi.appcore gamingtcui; do
+  [[ "$(dd if="$out/$dll.dll" bs=1 skip=64 count=16 2>/dev/null)" == "Wine builtin DLL" ]] && dd if=/dev/zero of="$out/$dll.dll" bs=1 seek=64 count=32 conv=notrunc 2>/dev/null
+done
+if command grep -l "Wine builtin DLL" "$out"/*.dll; then print "The files above would be ignored by Wine."; exit 1; fi
 # The service is the same program under another name.
 cp "$out/xodus-cli" "$out/xodus-service"
 printf $version > "$out/version.txt"

@@ -1,6 +1,8 @@
 # Xbox games in Marble
 
-This fork updates the part of MACxus that does the work, and makes it usable from another app: [Marble](https://github.com/byaydenrx/Marble), a game launcher for the Mac.
+This is the engine behind the Xbox store (Beta) in [Marble](https://github.com/byaydenrx/Marble), a game launcher for the Mac. **It's made for Marble and needs it.** On its own it's a command line program without a window, and the games need the Windows setup that Marble makes with your copy of CrossOver.
+
+This fork updates the part of MACxus that does the work, and makes it usable from another app.
 
 MACxus comes from Xodus Nexus 0.3.11. That project has since become [nexus-launcher](https://github.com/domsvoboda/nexus-launcher), a new program for Linux only. Its engine, [nexus-backend](https://github.com/domsvoboda/nexus-backend), is a separate program, so that is what was brought to the Mac here, at version 0.2.24. The new Linux interface isn't ported: Marble is the interface.
 
@@ -10,14 +12,18 @@ MACxus comes from Xodus Nexus 0.3.11. That project has since become [nexus-launc
 
 - `patches/nexus-backend`: the changes for macOS. The first carries MACxus's own Mac patches forward to 0.2.24. The others let another app show the sign-in, keep its own Keychain entry, and start and stop games.
 - `patches/nexus-wine.patch`: MACxus's fix for the last-error value on macOS, for the newer source.
-- `build.sh`: builds everything from pinned sources. The Windows files are `xgameruntime`, `libnghttp2`, `winhttp`, `windows.web`, `twinapi.appcore`, and `gamingtcui`.
+- `build.sh`: builds everything from pinned sources, and takes Wine's "builtin" mark off the Windows files, because Wine skips a marked file that it doesn't have itself. The Windows files are `xgameruntime`, `libnghttp2`, `winhttp`, `windows.web`, `twinapi.appcore`, and `gamingtcui`.
 - The patched backend's full source is also on the branch [`nexus-backend-macos`](https://github.com/byaydenrx/MACxus/tree/nexus-backend-macos). Its account-free tests: `./scripts/test-macos.sh`.
 
 ## Good to know
 
 - Unofficial. Not affiliated with Microsoft, Xbox, MACxus, or Nexus. You sign in with your own Microsoft account, on Microsoft's page, and only games you own or have with Game Pass start.
 - Games with anti-cheat don't run. Games in Microsoft's newest package kind (MSIXVC2) can be downloaded but not started yet.
-- The backend's tests pass on a Mac. Playing real games with this version hasn't been tested yet.
+- The backend's tests pass on a Mac. Signing in, downloading, and starting a game have worked with a real account. Few games have been tried, so expect rough edges.
+
+## Problems
+
+With Xbox games in Marble: [Marble's issues](https://github.com/byaydenrx/Marble/issues). With the MACxus app: [the original's issues](https://github.com/fladnaG86/MACxus/issues).
 
 ## Licenses
 
