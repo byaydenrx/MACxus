@@ -4,7 +4,7 @@
 # Needs: git, rustup's cargo, protobuf, cmake, autoconf, bison, and mingw-w64 (brew install protobuf cmake autoconf bison mingw-w64).
 # WORK=<folder> keeps the sources somewhere else than marble/work.
 set -eu
-here="${0:A:h}"; work="${WORK:-$here/work}"; out="$here/out"; version=0.2.24-mac.2
+here="${0:A:h}"; work="${WORK:-$here/work}"; out="$here/out"; version=0.2.24-mac.3
 export PATH="/opt/homebrew/opt/bison/bin:$PATH"
 mkdir -p "$work"; cd "$work"
 

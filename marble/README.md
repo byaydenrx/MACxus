@@ -11,7 +11,7 @@ MACxus comes from Xodus Nexus 0.3.11. That project has since become [nexus-launc
 ## What's here
 
 - `patches/nexus-backend`: the changes for macOS. The first carries MACxus's own Mac patches forward to 0.2.24. The others let another app show the sign-in, keep its own Keychain entry, and start and stop games.
-- `patches/nexus-wine.patch`: MACxus's fix for the last-error value on macOS, for the newer source.
+- `patches/nexus-wine.patch`: MACxus's fix for the last-error value on macOS, for the newer source, and an `ApiInformation` class that answers "not present" instead of "not implemented". Minecraft asks it about sharing, and ended when CrossOver's own returned an error.
 - `build.sh`: builds everything from pinned sources, and takes Wine's "builtin" mark off the Windows files, because Wine skips a marked file that it doesn't have itself. The Windows files are `xgameruntime`, `libnghttp2`, `winhttp`, `windows.web`, `twinapi.appcore`, and `gamingtcui`.
 - The patched backend's full source is also on the branch [`nexus-backend-macos`](https://github.com/byaydenrx/MACxus/tree/nexus-backend-macos). Its account-free tests: `./scripts/test-macos.sh`.
 

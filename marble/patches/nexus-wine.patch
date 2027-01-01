@@ -1,3 +1,365 @@
+diff --git a/dlls/twinapi.appcore/Makefile.in b/dlls/twinapi.appcore/Makefile.in
+index 1655171..6e5446e 100644
+--- a/dlls/twinapi.appcore/Makefile.in
++++ b/dlls/twinapi.appcore/Makefile.in
+@@ -5,6 +5,7 @@ IMPORTS   = combase advapi32
+ SOURCES = \
+ 	advertising_manager.c \
+ 	analytics_info.c \
++	api_information.c \
+ 	application_view.c \
+ 	classes.idl \
+ 	client_device_information.c \
+diff --git a/dlls/twinapi.appcore/api_information.c b/dlls/twinapi.appcore/api_information.c
+new file mode 100644
+index 0000000..73dc39e
+--- /dev/null
++++ b/dlls/twinapi.appcore/api_information.c
+@@ -0,0 +1,310 @@
++/*
++ * Copyright (C) 2023 Mohamad Al-Jaf
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Windows.Foundation.Metadata.ApiInformation, for Wine versions whose wintypes answers "not implemented".
++ * Programs take that for a failure: Minecraft asks whether DataTransferManager.IsSupported exists, and ends.
++ * From wintypes/main.c; the answer to everything Wine doesn't know is "not present". */
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++static const struct
++{
++    const WCHAR *name;
++    unsigned int max_major;
++}
++present_contracts[] =
++{
++    { L"Windows.Foundation.UniversalApiContract", 10, },
++};
++
++static BOOLEAN is_api_contract_present( HSTRING hname, unsigned int version )
++{
++    const WCHAR *name = WindowsGetStringRawBuffer( hname, NULL );
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(present_contracts); ++i)
++        if (!wcsicmp( name, present_contracts[i].name )) return version <= present_contracts[i].max_major;
++
++    return FALSE;
++}
++
++struct api_information_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IApiInformationStatics IApiInformationStatics_iface;
++    LONG ref;
++};
++
++static inline struct api_information_statics *impl_ais_from_IActivationFactory(IActivationFactory *iface)
++{
++    return CONTAINING_RECORD(iface, struct api_information_statics, IActivationFactory_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_factory_QueryInterface(IActivationFactory *iface, REFIID iid,
++        void **out)
++{
++    struct api_information_statics *impl = impl_ais_from_IActivationFactory(iface);
++
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown)
++            || IsEqualGUID(iid, &IID_IInspectable)
++            || IsEqualGUID(iid, &IID_IAgileObject)
++            || IsEqualGUID(iid, &IID_IActivationFactory))
++    {
++        IUnknown_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++
++    if (IsEqualGUID(iid, &IID_IApiInformationStatics))
++    {
++        IUnknown_AddRef(iface);
++        *out = &impl->IApiInformationStatics_iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE api_information_statics_factory_AddRef(IActivationFactory *iface)
++{
++    struct api_information_statics *impl = impl_ais_from_IActivationFactory(iface);
++    ULONG ref = InterlockedIncrement(&impl->ref);
++    TRACE("iface %p, ref %lu.\n", iface, ref);
++    return ref;
++}
++
++static ULONG STDMETHODCALLTYPE api_information_statics_factory_Release(IActivationFactory *iface)
++{
++    struct api_information_statics *impl = impl_ais_from_IActivationFactory(iface);
++    ULONG ref = InterlockedDecrement(&impl->ref);
++    TRACE("iface %p, ref %lu.\n", iface, ref);
++    return ref;
++}
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_factory_GetIids(IActivationFactory *iface, ULONG *iid_count,
++        IID **iids)
++{
++    FIXME("iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_factory_GetRuntimeClassName(IActivationFactory *iface,
++        HSTRING *class_name)
++{
++    FIXME("iface %p, class_name %p stub!\n", iface, class_name);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_factory_GetTrustLevel(IActivationFactory *iface,
++        TrustLevel *trust_level)
++{
++    FIXME("iface %p, trust_level %p stub!\n", iface, trust_level);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_factory_ActivateInstance(IActivationFactory *iface,
++        IInspectable **instance)
++{
++    FIXME("iface %p, instance %p stub!\n", iface, instance);
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl api_information_statics_factory_vtbl =
++{
++    api_information_statics_factory_QueryInterface,
++    api_information_statics_factory_AddRef,
++    api_information_statics_factory_Release,
++    /* IInspectable methods */
++    api_information_statics_factory_GetIids,
++    api_information_statics_factory_GetRuntimeClassName,
++    api_information_statics_factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    api_information_statics_factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE(api_information_statics, IApiInformationStatics, struct api_information_statics, IActivationFactory_iface)
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_IsTypePresent(
++        IApiInformationStatics *iface, HSTRING type_name, BOOLEAN *value)
++{
++    FIXME("iface %p, type_name %s, value %p stub!\n", iface, debugstr_hstring(type_name), value);
++
++    if (!type_name)
++        return E_INVALIDARG;
++
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_IsMethodPresent(
++        IApiInformationStatics *iface, HSTRING type_name, HSTRING method_name, BOOLEAN *value)
++{
++    FIXME("iface %p, type_name %s, method_name %s, value %p stub!\n", iface,
++            debugstr_hstring(type_name), debugstr_hstring(method_name), value);
++
++    if (!type_name)
++        return E_INVALIDARG;
++
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_IsMethodPresentWithArity(
++        IApiInformationStatics *iface, HSTRING type_name, HSTRING method_name,
++        UINT32 input_parameter_count, BOOLEAN *value)
++{
++    FIXME("iface %p, type_name %s, method_name %s, input_parameter_count %u, value %p stub!\n",
++            iface, debugstr_hstring(type_name), debugstr_hstring(method_name),
++            input_parameter_count, value);
++
++    if (!type_name)
++        return E_INVALIDARG;
++
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_IsEventPresent(
++        IApiInformationStatics *iface, HSTRING type_name, HSTRING event_name, BOOLEAN *value)
++{
++    FIXME("iface %p, type_name %s, event_name %s, value %p stub!\n", iface,
++            debugstr_hstring(type_name), debugstr_hstring(event_name), value);
++
++    if (!type_name)
++        return E_INVALIDARG;
++
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_IsPropertyPresent(
++        IApiInformationStatics *iface, HSTRING type_name, HSTRING property_name, BOOLEAN *value)
++{
++    FIXME("iface %p, type_name %s, property_name %s, value %p stub!\n", iface,
++            debugstr_hstring(type_name), debugstr_hstring(property_name), value);
++
++    if (!type_name)
++        return E_INVALIDARG;
++
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_IsReadOnlyPropertyPresent(
++        IApiInformationStatics *iface, HSTRING type_name, HSTRING property_name,
++        BOOLEAN *value)
++{
++    FIXME("iface %p, type_name %s, property_name %s, value %p stub!\n", iface,
++            debugstr_hstring(type_name), debugstr_hstring(property_name), value);
++
++    if (!type_name)
++        return E_INVALIDARG;
++
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_IsWriteablePropertyPresent(
++        IApiInformationStatics *iface, HSTRING type_name, HSTRING property_name, BOOLEAN *value)
++{
++    FIXME("iface %p, type_name %s, property_name %s, value %p stub!\n", iface,
++            debugstr_hstring(type_name), debugstr_hstring(property_name), value);
++
++    if (!type_name)
++        return E_INVALIDARG;
++
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_IsEnumNamedValuePresent(
++        IApiInformationStatics *iface, HSTRING enum_type_name, HSTRING value_name, BOOLEAN *value)
++{
++    FIXME("iface %p, enum_type_name %s, value_name %s, value %p stub!\n", iface,
++            debugstr_hstring(enum_type_name), debugstr_hstring(value_name), value);
++
++    if (!enum_type_name)
++        return E_INVALIDARG;
++
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_IsApiContractPresentByMajor(
++        IApiInformationStatics *iface, HSTRING contract_name, UINT16 major_version, BOOLEAN *value)
++{
++    FIXME("iface %p, contract_name %s, major_version %u, value %p semi-stub.\n", iface,
++            debugstr_hstring(contract_name), major_version, value);
++
++    if (!contract_name)
++        return E_INVALIDARG;
++
++    *value = is_api_contract_present( contract_name, major_version );
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE api_information_statics_IsApiContractPresentByMajorAndMinor(
++        IApiInformationStatics *iface, HSTRING contract_name, UINT16 major_version,
++        UINT16 minor_version, BOOLEAN *value)
++{
++    FIXME("iface %p, contract_name %s, major_version %u, minor_version %u, value %p stub!\n", iface,
++            debugstr_hstring(contract_name), major_version, minor_version, value);
++
++    if (!contract_name)
++        return E_INVALIDARG;
++
++    *value = is_api_contract_present( contract_name, major_version );
++    return S_OK;
++}
++
++static const struct IApiInformationStaticsVtbl api_information_statics_vtbl =
++{
++    api_information_statics_QueryInterface,
++    api_information_statics_AddRef,
++    api_information_statics_Release,
++    /* IInspectable methods */
++    api_information_statics_GetIids,
++    api_information_statics_GetRuntimeClassName,
++    api_information_statics_GetTrustLevel,
++    /* IApiInformationStatics methods */
++    api_information_statics_IsTypePresent,
++    api_information_statics_IsMethodPresent,
++    api_information_statics_IsMethodPresentWithArity,
++    api_information_statics_IsEventPresent,
++    api_information_statics_IsPropertyPresent,
++    api_information_statics_IsReadOnlyPropertyPresent,
++    api_information_statics_IsWriteablePropertyPresent,
++    api_information_statics_IsEnumNamedValuePresent,
++    api_information_statics_IsApiContractPresentByMajor,
++    api_information_statics_IsApiContractPresentByMajorAndMinor
++};
++
++static struct api_information_statics api_information_statics =
++{
++    {&api_information_statics_factory_vtbl},
++    {&api_information_statics_vtbl},
++    1
++};
++
++IActivationFactory *api_information_factory = &api_information_statics.IActivationFactory_iface;
+diff --git a/dlls/twinapi.appcore/main.c b/dlls/twinapi.appcore/main.c
+index e04d270..aa1c3ec 100644
+--- a/dlls/twinapi.appcore/main.c
++++ b/dlls/twinapi.appcore/main.c
+@@ -53,6 +53,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         IActivationFactory_QueryInterface( application_view_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, RuntimeClass_Windows_ApplicationModel_DataTransfer_DataTransferManager ))
+         IActivationFactory_QueryInterface( data_transfer_manager_statics_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( buffer, L"Windows.Foundation.Metadata.ApiInformation" ))
++        IActivationFactory_QueryInterface( api_information_factory, &IID_IActivationFactory, (void **)factory );
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+index a4b721e..f1ff335 100644
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -31,6 +31,8 @@
+ #define WIDL_using_Windows_Foundation
+ #define WIDL_using_Windows_Foundation_Collections
+ #include "windows.foundation.h"
++#define WIDL_using_Windows_Foundation_Metadata
++#include "windows.foundation.metadata.h"
+ #define WIDL_using_Windows_Security_ExchangeActiveSyncProvisioning
+ #include "windows.security.exchangeactivesyncprovisioning.h"
+ #define WIDL_using_Windows_System_Profile
+@@ -48,6 +50,7 @@ extern IActivationFactory *application_view_factory;
+ extern IActivationFactory *client_device_information_factory;
+ extern IActivationFactory *analytics_info_factory;
+ extern IActivationFactory *advertising_manager_factory;
++extern IActivationFactory *api_information_factory;
+ extern IActivationFactory *data_transfer_manager_statics_factory;
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
 diff --git a/include/winbase.h b/include/winbase.h
 index 3b22871..6c8c10d 100644
 --- a/include/winbase.h
