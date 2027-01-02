@@ -77,7 +77,8 @@ new parts to the Mac, and leaves the window to Slate.
 
 **Slate 0.1 uses [0.2.24-mac.6](https://github.com/byaydenrx/MACxus/releases/tag/xbox-0.2.24-mac.6).** The source here is one step ahead, at
 0.2.25-mac.7: it recovers interrupted updates, restores games missing from the library, and fixes a crash that could damage a save
-when a game closes. It passes its tests, but nobody has played with it yet, so it isn't released.
+when a game closes. It's out as a [test version](https://github.com/byaydenrx/MACxus/releases/tag/xbox-0.2.25-mac.7): it passes the same tests as
+mac.6, but hasn't been played with yet.
 
 Changes of our own, in [`slate/patches`](slate/patches):
 - Sign-in and downloads that another app can show, with a Keychain entry of its own.

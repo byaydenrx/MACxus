@@ -16,7 +16,7 @@ Built from [nexus-backend](https://github.com/domsvoboda/nexus-backend) 0.2.25, 
 
 - The backend's account-free tests pass on a Mac.
 - The runtime's own tests run under CrossOver's Wine. Six of its programs fail or don't finish there, the same six as in the build before.
-- mac.7, the version here, hasn't been tried with a real account yet, so it isn't released. mac.6, which Slate 0.1 uses, has: signing in, downloading, and playing. Its source is the tag `xbox-0.2.24-mac.6`.
+- mac.7, the version here, is out as a test version: it hasn't been tried with a real account yet. mac.6, which Slate 0.1 uses, has: signing in, downloading, and playing. Its source is the tag `xbox-0.2.24-mac.6`.
 
 ## Licenses
 
