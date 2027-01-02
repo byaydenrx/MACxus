@@ -1,4 +1,4 @@
-From baf85e76c4d6ad66a75acc916ba2cae3598ed7ba Mon Sep 17 00:00:00 2001
+From 9338ac6d332842fec05d1f8075b8a02801b962f7 Mon Sep 17 00:00:00 2001
 From: byaydenrx <byaydenrx@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 17:24:41 -0500
 Subject: [PATCH 1/3] Run on macOS: RAM disk launch view, one Keychain item,
@@ -41,7 +41,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  create mode 100755 scripts/test-macos.sh
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 7eca9bc..c526a45 100644
+index 84be50c..7e640a9 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -7837,6 +7837,7 @@ dependencies = [
@@ -132,7 +132,7 @@ index afdecc5..fb0f9c4 100644
              if entry.is_null() {
                  let code = errno();
 diff --git a/crates/xodus-cli/Cargo.toml b/crates/xodus-cli/Cargo.toml
-index bf954b9..71439be 100644
+index 0a6241f..ea79567 100644
 --- a/crates/xodus-cli/Cargo.toml
 +++ b/crates/xodus-cli/Cargo.toml
 @@ -5,6 +5,7 @@ edition = "2024"
@@ -1022,13 +1022,13 @@ index 2056c13..e7d4390 100644
 +    }
  }
 diff --git a/crates/xodus-cli/src/commands/streaming.rs b/crates/xodus-cli/src/commands/streaming.rs
-index 8983e6b..495ccfb 100644
+index f04f509..d21446e 100644
 --- a/crates/xodus-cli/src/commands/streaming.rs
 +++ b/crates/xodus-cli/src/commands/streaming.rs
 @@ -74,11 +74,11 @@ enum ProgressEvent {
      Paused { paused: bool },
      Completed { success: bool },
-     Traffic { network: u64, reused: u64 },
+     Traffic { id: usize, network: u64, reused: u64 },
 -    #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
 +    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
      Msixvc2Plan { total: u64, logical: u64 },
@@ -1049,16 +1049,16 @@ index 8983e6b..495ccfb 100644
          eprintln!("MSIXVC2 requires a new Store base installation in a private reservation.");
          return ExitCode::FAILURE;
      }
-@@ -315,7 +315,7 @@ where
-                     total_progess.set_message(name);
+@@ -320,7 +320,7 @@ where
+                     if let Some(bar) = bars.get(&id) { bar.inc(delta); }
+                     total_progess.inc(delta);
                  }
-                 ProgressEvent::Paused { .. } | ProgressEvent::Traffic { .. } => {}
 -                #[cfg(all(target_os = "linux", feature = "msixvc2-stage"))]
 +                #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "msixvc2-stage"))]
                  ProgressEvent::Msixvc2Plan { .. } | ProgressEvent::Msixvc2Received(_) | ProgressEvent::Msixvc2Writing => {}
                  ProgressEvent::Completed { .. } => break,
              }
-@@ -378,7 +378,7 @@ where
+@@ -383,7 +383,7 @@ where
      let reader = match crate::msixvc2_metadata::inspect_input(reader, l, timing).await {
          Ok(crate::msixvc2_metadata::Input::Legacy(reader)) => reader,
          Ok(crate::msixvc2_metadata::Input::Msixvc2 { metadata: descriptor, snapshot: _snapshot }) => {
@@ -1068,10 +1068,10 @@ index 8983e6b..495ccfb 100644
                  use crate::msixvc2_install::TransferEvent;
                  return match crate::msixvc2_install::stage_store(&_snapshot, &store, content, tokens, async |event| {
 diff --git a/crates/xodus-cli/src/commands/streaming_preflight_tests.rs b/crates/xodus-cli/src/commands/streaming_preflight_tests.rs
-index cd162b7..b00ce12 100644
+index 9eeca0e..e468a96 100644
 --- a/crates/xodus-cli/src/commands/streaming_preflight_tests.rs
 +++ b/crates/xodus-cli/src/commands/streaming_preflight_tests.rs
-@@ -212,6 +212,8 @@ fn streaming_ntfs_empty_files_preserve_legacy_checkpoint_and_resume_bytes() {
+@@ -221,6 +221,8 @@ fn streaming_ntfs_empty_files_preserve_legacy_checkpoint_and_resume_bytes() {
      let names = [r"tiles\pc\local.json".to_owned(), "BODY.BIN".to_owned()];
      empty_files::materialize(folder.directory(), &segments, &names).unwrap();
      assert_eq!(fs::metadata(path.join("tiles/pc/local.json")).unwrap().len(), 0);
@@ -1081,10 +1081,10 @@ index cd162b7..b00ce12 100644
      assert_eq!(fs::read(path.join("body.bin")).unwrap(), body);
      assert_eq!(fs::read(&journal_path).unwrap(), old_journal);
 diff --git a/crates/xodus-cli/src/commands/streaming_progress.rs b/crates/xodus-cli/src/commands/streaming_progress.rs
-index 67df4ec..a2b2ca7 100644
+index 57d1de3..edcca5b 100644
 --- a/crates/xodus-cli/src/commands/streaming_progress.rs
 +++ b/crates/xodus-cli/src/commands/streaming_progress.rs
-@@ -138,7 +138,7 @@ impl State {
+@@ -141,7 +141,7 @@ impl State {
                  };
                  return true;
              }
@@ -1093,7 +1093,7 @@ index 67df4ec..a2b2ca7 100644
              ProgressEvent::Msixvc2Plan { total, logical } => {
                  self.phase = "downloading";
                  self.total = Some(total);
-@@ -147,12 +147,12 @@ impl State {
+@@ -150,12 +150,12 @@ impl State {
                  self.msixvc2_logical_bytes = Some(logical);
                  return true;
              }
@@ -1108,7 +1108,7 @@ index 67df4ec..a2b2ca7 100644
              ProgressEvent::Msixvc2Writing => {
                  self.phase = "finalizing";
                  return true;
-@@ -235,7 +235,7 @@ fn emit(state: &State, sequence: u64, rate: u64) {
+@@ -238,7 +238,7 @@ fn emit(state: &State, sequence: u64, rate: u64) {
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -1131,7 +1131,7 @@ index 199abc1..0124439 100644
      fn streaming_resume_keeps_legacy_paths_with_long_json_encodings() {
          let root = tempfile::tempdir().unwrap();
 diff --git a/crates/xodus-cli/src/main.rs b/crates/xodus-cli/src/main.rs
-index a6fb9b4..16d900f 100644
+index f7d9c81..97aa307 100644
 --- a/crates/xodus-cli/src/main.rs
 +++ b/crates/xodus-cli/src/main.rs
 @@ -12,21 +12,22 @@ mod dlc_view_launch;
@@ -1169,7 +1169,7 @@ index a6fb9b4..16d900f 100644
      #[command(name = "stage-msixvc2", about = "Verify and install MSIXVC2 into a new isolated directory without enabling launch")]
      StageMsixvc2(msixvc2_install::Options),
      #[command(about = "Download msixvc or xsp files fo given game")]
-@@ -220,7 +221,7 @@ enum SubCommand {
+@@ -224,7 +225,7 @@ enum SubCommand {
          destination: String,
          #[arg(long, help = "Content ID explicitly selected from resolve-package for this Store product")]
          selected_content_id: Option<String>,
@@ -1178,7 +1178,7 @@ index a6fb9b4..16d900f 100644
          #[arg(long, requires_all = ["selected_content_id", "progress_json"], help = "Allow MSIXVC2 only for a newly reserved private Store base installation")]
          fresh_msixvc2: bool,
          #[arg(
-@@ -362,9 +363,19 @@ fn portable_profile_base() -> std::path::PathBuf {
+@@ -366,9 +367,19 @@ fn portable_profile_base() -> std::path::PathBuf {
  fn main() -> ExitCode {
      #[cfg(target_os = "linux")]
      if let Some(code) = dlc_view_launch::dispatch() { return code; }
@@ -1198,7 +1198,7 @@ index a6fb9b4..16d900f 100644
  fn http_client() -> Option<reqwest::Client> {
      reqwest::ClientBuilder::new()
          .user_agent(format!("xodus-cli/{}", env!("CARGO_PKG_VERSION")))
-@@ -491,7 +502,7 @@ async fn run_main() -> ExitCode {
+@@ -495,7 +506,7 @@ async fn run_main() -> ExitCode {
          },
          None => None,
      };
@@ -1207,7 +1207,7 @@ index a6fb9b4..16d900f 100644
      if let Some(SubCommand::Streaming { fresh_msixvc2: true, destination, source, .. }) = &args.command {
          if portable.is_none() {
              eprintln!("MSIXVC2 staging requires an explicitly selected portable Store profile.");
-@@ -597,7 +608,7 @@ async fn run_main() -> ExitCode {
+@@ -601,7 +612,7 @@ async fn run_main() -> ExitCode {
          ).await;
      }
  
@@ -1216,7 +1216,7 @@ index a6fb9b4..16d900f 100644
      if let Some(SubCommand::StageMsixvc2(options)) = &args.command {
          let Some((selection, captured)) = &portable else {
              eprintln!("Select an already signed-in portable Store account with --credential-store portable --profile <id>.");
-@@ -732,7 +743,7 @@ async fn run_main() -> ExitCode {
+@@ -738,7 +749,7 @@ async fn run_main() -> ExitCode {
          #[cfg(all(target_os = "linux", feature = "linux-keyring"))]
          SubCommand::KeyringCreate { .. } => unreachable!(),
          SubCommand::ResolvePackage { .. } | SubCommand::InspectMsixvc2 { .. } => unreachable!(),
@@ -1225,7 +1225,7 @@ index a6fb9b4..16d900f 100644
          SubCommand::StageMsixvc2(_) => unreachable!(),
          SubCommand::Download {
              product,
-@@ -797,7 +808,7 @@ async fn run_main() -> ExitCode {
+@@ -803,7 +814,7 @@ async fn run_main() -> ExitCode {
              source,
              destination,
              selected_content_id,
@@ -1234,7 +1234,7 @@ index a6fb9b4..16d900f 100644
              fresh_msixvc2,
              progress_json,
              control_stdin,
-@@ -807,7 +818,7 @@ async fn run_main() -> ExitCode {
+@@ -813,7 +824,7 @@ async fn run_main() -> ExitCode {
              parallel,
          } => {
              msixvc::bandwidth::set_limit_kib(download_limit_kib);

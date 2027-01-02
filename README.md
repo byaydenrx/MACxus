@@ -1,171 +1,140 @@
 <div align="center">
 
-<img src="assets/icon.png" width="96" alt="MACxus" />
+<img src="slate/images/icon.png" width="112" alt="Slate's icon">
 
-# MACxus
+# Slate's Xbox engine
 
-Your Microsoft Store / PC Game Pass games, on Apple Silicon Macs.<br>
-I tuoi giochi PC del Microsoft Store / PC Game Pass, sui Mac Apple Silicon.
+**Your Xbox PC and Game Pass games, in [Slate](https://github.com/byaydenrx/Slate), on a Mac.**<br>
+A fork of [MACxus](https://github.com/fladnaG86/MACxus), rebuilt around the newest Nexus as an engine for another app.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[**Get Slate**](https://github.com/byaydenrx/Slate/releases/latest) · [What works](#what-works) · [How it works](#how-it-works) · [What's different here](#whats-different-here) · [Build it](#build-it-yourself) · [Credits](#credits)
 
-**[English](#english)** · **[Italiano](#italiano)** · [Discoveries / Scoperte](docs/DISCOVERIES.md)
-
-<img src="docs/screenshots/macxus-home.png" width="49%" alt="MACxus Home on macOS" /> <img src="docs/screenshots/macxus-library.png" width="49%" alt="MACxus My Library on macOS" />
-
-*MACxus running on a MacBook Pro M1 Max / MACxus su un MacBook Pro M1 Max.*
+<img src="slate/images/game.webp" alt="TUNIC from Xbox in Slate, installed and ready to play">
 
 </div>
 
+This is the part of Slate that signs in to Xbox, downloads your PC games, and starts them with Xbox sign-in, cloud saves, and
+achievements.
+
 > [!IMPORTANT]
-> **This fork is made for [Slate](https://github.com/byaydenrx/Slate), and needs it.** It holds the engine behind Slate's Xbox store (Beta): the newest Nexus backend (0.2.24), brought to macOS. It has no window of its own. Slate signs you in, downloads your games, and starts them. See [slate/](slate/README.md).
->
-> Want an app that works without Slate? Get [the original MACxus](https://github.com/fladnaG86/MACxus). Its app is described below and isn't changed here.
->
-> Questo fork è fatto per [Slate](https://github.com/byaydenrx/Slate) e ne ha bisogno. Per un'app che funziona da sola, usa [MACxus originale](https://github.com/fladnaG86/MACxus).
+> **It's made for Slate and needs it.** It has no window of its own, and there's nothing here to install by hand: Slate downloads it
+> when you add Xbox. Want an app that works without Slate? Get [the original MACxus](https://github.com/fladnaG86/MACxus).
 
-> [!CAUTION]
-> MACxus is an independent, unofficial macOS port of [Xodus Nexus](https://github.com/domsvoboda/xodus-nexus), which is built on [Xodus](https://github.com/xodus-gaming/xodus). It is **not** made by the Xodus or Xodus Nexus developers, and it is not affiliated with Microsoft, Xbox, Apple or CodeWeavers. Report MACxus problems **only** [here](https://github.com/fladnaG86/MACxus/issues).
->
-> MACxus è un port macOS indipendente e non ufficiale di [Xodus Nexus](https://github.com/domsvoboda/xodus-nexus), basato su [Xodus](https://github.com/xodus-gaming/xodus). **Non** è fatto dagli sviluppatori di Xodus o Xodus Nexus e non è affiliato a Microsoft, Xbox, Apple o CodeWeavers. Segnala i problemi di MACxus **solo** [qui](https://github.com/fladnaG86/MACxus/issues).
+> [!NOTE]
+> Beta, and unofficial. It isn't affiliated with or supported by Microsoft or Xbox. You sign in with your own account on Microsoft's
+> page, and only games you own or have with Game Pass start. No game files are included.
 
----
+## Use it
 
-## English
+1. Get [Slate](https://github.com/byaydenrx/Slate). You need an Apple silicon Mac with macOS 26 or later, and your own copy of
+   [CrossOver](https://www.codeweavers.com/crossover).
+2. On Home, click **Xbox**, and sign in on Microsoft's page.
+3. Open a game, click **Install**, then **Play**.
 
-MACxus signs in with your Microsoft account, shows your library (owned and Game Pass games), downloads games and launches them with Wine on macOS, with Xbox sign-in and cloud saves for supported titles. No game files are included: you need a valid purchase or subscription.
+<img src="slate/images/game-pass.webp" alt="Nine Sols from Game Pass in Slate, ready to install">
 
-### Status: beta
+## What works
 
-Developed and mostly tested on one machine (MacBook Pro M1 Max, macOS 27.2, CrossOver 26.3), with a few community reports from M4 and M5 Macs. Expect rough edges.
+| | |
+|---|---|
+| **Library** | PC games you bought, and the ones in PC Game Pass |
+| **Downloads** | Pause, resume, cancel, updates, and a choice of disk |
+| **Playing** | Xbox sign-in, achievements, play time, and recently played on your profile |
+| **Input** | Controllers, mouse, and keyboard, through GameInput and XInput |
+| **Cloud saves** | Built in for games that use them, but hardly tried yet. If a save changed on two computers, it asks which to keep and backs up both |
 
-Working so far: TUNIC, Deep Rock Galactic, Minecraft Dungeons II, Nine Sols, Super Meat Boy 3D, Mad King Redemption, MARVEL Cosmic Invasion, Vampire Survivors, and Space Marine 2 offline. Halo works with M1 glitches; Forza Horizon 6 does not.
+**Played on a real account:** Stardew Valley, Hollow Knight, and Minecraft for Windows (Preview). That's a short list, so
+[tell me](https://github.com/byaydenrx/Slate/issues) how others go. MACxus keeps
+[reports of more games](docs/COMPATIBILITY.md), made with its own app and engine.
 
-**[Game compatibility](docs/COMPATIBILITY.md#english): alphabetical layer comparison matrix and per-game test reports.** Tried a game? [Send a game report](https://github.com/fladnaG86/MACxus/issues/new?template=02-game-report.yml).
+**Doesn't work**
+- Games with anti-cheat.
+- Games in Microsoft's newest kind of package (MSIXVC2). They download, but can't start yet.
+- Installing add-ons you own. The engine can use them, but Slate has no button for it yet.
+- Ubisoft's Game Pass games don't use this. Slate hands those to Ubisoft Connect.
 
-### Requirements
+## How it works
 
-- Apple Silicon Mac with **Rosetta 2** (`softwareupdate --install-rosetta --agree-to-license`).
-- **[CrossOver](https://www.codeweavers.com/crossover) 26.x** in `/Applications`: it provides D3DMetal and libraries used by both engines (paid software with a free trial).
-- Packaged Apple Silicon builds include the backend. Git, Rust and protoc are needed only for developer builds, not for users.
-- A Microsoft account that owns the game or has PC Game Pass.
+```mermaid
+flowchart LR
+    S[Slate] -->|signs in, downloads, starts| B[xodus-cli]
+    B -->|licenses and downloads| M[Microsoft]
+    B -->|starts with your CrossOver| G[The game]
+    G -->|sign-in, saves, achievements| X[xgameruntime.dll]
+    X --> B
+    X --> M
+```
 
-### Install
+- **`xodus-cli`** is a Mac program. It keeps your sign-in in the Keychain, gets licenses, downloads games, and starts them.
+- **`xgameruntime.dll`** and a few other Windows files stand in for the parts of Windows that Xbox games expect. Slate copies them
+  into a bottle of their own.
 
-These steps apply to bundled builds. The original `0.3.11-mac.1` beta required a local backend build; use a bundled release when available.
+## What's different here
 
-**New to Mac or to Terminal?** Follow the step-by-step [Getting started guide](docs/GETTING-STARTED.md#english): every command is ready to copy and paste.
+MACxus is a whole app, made from Xodus Nexus 0.3.11. Nexus has since been rewritten as separate parts for Linux. This fork brings the
+new parts to the Mac, and leaves the window to Slate.
 
-1. Download `MACxus-…-arm64.dmg` from [Releases](https://github.com/fladnaG86/MACxus/releases) and drag MACxus to Applications.
-2. The beta is **not signed**: try opening it once, then use **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/MACxus.app`.
-3. The included **Xodus backend** is ready automatically; no compilation or extra build tools are needed.
-4. **Settings → Nexus runtime**: install the runtime. MACxus picks the release its patched DLLs were built for.
-5. **Settings → Wine engine → Install Highball engine** (recommended for D3D12 / Unreal games); otherwise CrossOver is used.
-6. Sign in, install a game, press **Play**. If macOS asks for Keychain access, choose **Always Allow**.
+| | MACxus | This fork |
+|---|---|---|
+| **What it is** | An app | An engine for Slate |
+| **Nexus backend** | The one from 0.3.11, with patches | 0.2.24 in Slate 0.1, 0.2.25 here |
+| **XGameRuntime** | The older C version, with patches | The newer C++ version, January 2027 |
+| **Wine** | Highball or CrossOver | CrossOver, set up by Slate |
 
-### Games on an external SSD
+**Slate 0.1 uses [0.2.24-mac.6](https://github.com/byaydenrx/MACxus/releases/tag/xbox-0.2.24-mac.6).** The source here is one step ahead, at
+0.2.25-mac.7: it recovers interrupted updates, restores games missing from the library, and fixes a crash that could damage a save
+when a game closes. It passes its tests, but nobody has played with it yet, so it isn't released.
 
-Short on internal disk space? Games can live on an external drive. In **Settings → Game storage** (also offered when you install a game) MACxus lists your disks with their free space:
+Changes of our own, in [`slate/patches`](slate/patches):
+- Sign-in and downloads that another app can show, with a Keychain entry of its own.
+- Games show under recently played on Xbox, without a Linux launcher running beside them.
+- GameInput with the mouse, and the touch keyboard's Windows class, which Minecraft needs.
+- Windows files marked so that CrossOver uses them instead of its own.
 
-- **APFS or Mac OS Extended (HFS+) drive**: press **Choose folder** and pick a folder.
-- **exFAT / FAT / NTFS drive** (most SSDs come formatted this way): these cannot hold the symbolic links games need, so press **Create APFS image**, choose a size in GB, and MACxus creates `MACxus.sparsebundle` on that drive. The image only takes the space actually used (up to the size you chose) and the drive keeps working with Windows/other devices.
+The MACxus app's source is still here, kept up to date with the original. It isn't what Slate uses. Its page is now
+[docs/README-macxus.md](docs/README-macxus.md).
 
-MACxus re-mounts the image every time it starts and checks the free space before each download. If the drive is unplugged, its games show **Drive disconnected** until you reconnect it. The Wine bottles and the launcher data stay on the internal disk (a few GB).
+## Build it yourself
 
-For bug reports enable **Settings → Game logging** and attach `~/Library/Application Support/MACxus/logs/<id>-latest.log` (review it first).
+You need Rust and a few tools: `brew install protobuf cmake autoconf bison mingw-w64`.
 
-### DLSS
+```bash
+slate/build.sh
+```
 
-Some games, Unreal Engine titles in particular, start through a small launcher stub that checks for the Microsoft Visual C++ 2015-2022 runtime and stops with a "missing" dialog. Two fixes, both in the game's context menu or settings: **Install / update VC++** puts the official runtime into the game's Wine bottle, and **Launch tools → Custom executable** launches another file inside the game folder instead of the manifest entry (for example `Binaries/WinGDK/<Game>-WinGDK-Shipping.exe`). The custom executable must be one of the package's protected images; a wrong path fails before launch with a clear message.
+It fetches pinned sources, applies the patches, and puts everything in `slate/out`. More about each patch is in
+[slate/README.md](slate/README.md). The finished backend source is also on the branch
+[`nexus-backend-macos-0.2.25`](https://github.com/byaydenrx/MACxus/tree/nexus-backend-macos-0.2.25).
 
-In a game's settings, **Launch tools → Enable DLSS (CrossOver)** exposes CrossOver's DLSS support for that game. It requires Apple silicon and a compatible game: macOS Tahoe or newer with D3DMetal, Sonoma or newer with DXMT. Select DLSS in the game's graphics settings too. The option is off by default and applies on the next launch; it does not change other games or engines.
+## Problems
 
-### Controllers
+- **Xbox games in Slate:** [Slate's issues](https://github.com/byaydenrx/Slate/issues).
+- **The MACxus app:** [the original's issues](https://github.com/fladnaG86/MACxus/issues).
+- Please don't send problems from here to Nexus or Xodus. They don't make this version.
 
-- **DualSense / DualShock**: open the game's settings and enable **DualSense compatibility mode**. The pad is then presented as an Xbox (XInput) controller; haptics and adaptive triggers are not available in this mode.
-- **Halo: Campaign Evolved:** direct gamepad controls and button prompts confirmed with **Steam Controller 2** and **Xbox Elite Series 2 over Bluetooth** on **CrossOver Preview Rosetta 20261015**. No GameInput replacement or DualSense compatibility mode was needed; the game identified the Steam Controller as a Steam Controller. Rumble, Elite paddles and advanced features were not verified.
-- **GameInput:** the tested Wine implementation still returns a stub error, but a game may support another input path. Check the game/controller/engine combination before enabling a workaround.
+## Credits
 
-### What is different from Xodus Nexus
+Nearly all of the hard work is theirs.
 
-Everything macOS-specific is documented in [docs/DISCOVERIES.md](docs/DISCOVERIES.md): RAM-disk launch overlay instead of `WINE_DLL_FILE_MAP`, loopback bridge to the account service, Highball engine support, the `%gs:0x68` last-error fix, patched runtime DLLs shipped in the app (`assets/mac-runtime-dlls`, patches in `assets/runtime-patches`), DualSense handling and per-game profiles.
+- **[MACxus](https://github.com/fladnaG86/MACxus)** by [Maurizio](https://github.com/fladnaG86), who brought Nexus to the Mac. The
+  launch from a RAM disk, the Keychain entry, and the last-error fix began there. With
+  [Nicolas Labiano](https://github.com/nicolabiano), [zachspartofaday](https://github.com/zachspartofaday), and contributors.
+  If it's useful to you, [Maurizio is on Ko-fi](https://ko-fi.com/mauriziolante).
+- **[Nexus](https://github.com/domsvoboda/nexus-backend)** by [Dominik Svoboda](https://github.com/domsvoboda) and contributors:
+  the backend, the runtime, and the Wine changes used here
+- **[Xodus](https://github.com/xodus-gaming/xodus)** by [Paweł Lidwin](https://github.com/imLinguin),
+  [Vidi0](https://github.com/Vidi0), [ChristopherHX](https://github.com/ChristopherHX),
+  [BellezaEmporium](https://github.com/BellezaEmporium), and contributors, where it all began
+- **[XGameRuntime](https://github.com/xodus-gaming/xgameruntime)** by [Weather-OS](https://github.com/Weather-OS),
+  [ChristopherHX](https://github.com/ChristopherHX), and contributors
+- **[The Wine project](https://www.winehq.org)** and **[CodeWeavers](https://www.codeweavers.com)**
+- **[nghttp2](https://github.com/nghttp2/nghttp2)** by [Tatsuhiro Tsujikawa](https://github.com/tatsuhiro-t) and contributors
 
----
+The Slate parts are by [byaydenrx](https://github.com/byaydenrx), written with a lot of help from an AI coding assistant
+([Claude](https://claude.com/claude-code)). Did I forget you? [Open an issue](https://github.com/byaydenrx/Slate/issues).
 
-## Italiano
+## License
 
-MACxus accede con il tuo account Microsoft, mostra la libreria (giochi acquistati e Game Pass), scarica i giochi e li avvia con Wine su macOS, con login Xbox e salvataggi cloud per i titoli supportati. Nessun file di gioco è incluso: serve un acquisto o un abbonamento valido.
-
-### Stato: beta
-
-Sviluppato e provato soprattutto su una macchina (MacBook Pro M1 Max, macOS 27.2, CrossOver 26.3), con alcuni resoconti della community da Mac M4 e M5. Aspettati qualche spigolo.
-
-Funzionano finora: TUNIC, Deep Rock Galactic, Minecraft Dungeons II, Nine Sols, Super Meat Boy 3D, Mad King Redemption, MARVEL Cosmic Invasion, Vampire Survivors e Space Marine 2 offline. Halo funziona con glitch su M1; Forza Horizon 6 no.
-
-**[Compatibilità dei giochi](docs/COMPATIBILITY.md#italiano): matrice alfabetica di confronto tra motori e resoconti delle prove per gioco.** Hai provato un gioco? [Invia un resoconto](https://github.com/fladnaG86/MACxus/issues/new?template=02-game-report.yml).
-
-### Requisiti
-
-- Mac Apple Silicon con **Rosetta 2** (`softwareupdate --install-rosetta --agree-to-license`).
-- **[CrossOver](https://www.codeweavers.com/crossover) 26.x** in Applicazioni: fornisce D3DMetal e librerie usate da entrambi i motori (a pagamento, con prova gratuita).
-- Il backend è incluso nelle build Apple Silicon. Git, Rust e protoc servono solo per le build di sviluppo, non agli utenti.
-- Un account Microsoft che possiede il gioco o ha PC Game Pass.
-
-### Installazione
-
-Questi passi valgono per le build con backend incluso. La beta originale `0.3.11-mac.1` richiedeva la compilazione locale: usa una release con backend incluso quando disponibile.
-
-**Nuovo sul Mac o sul Terminale?** Segui la [guida passo per passo](docs/GETTING-STARTED.md#italiano): ogni comando è pronto da copiare e incollare.
-
-1. Scarica `MACxus-…-arm64.dmg` da [Releases](https://github.com/fladnaG86/MACxus/releases) e trascina MACxus in Applicazioni.
-2. La beta **non è firmata**: prova ad aprirla una volta, poi usa **Impostazioni di Sistema → Privacy e sicurezza → Apri comunque**, oppure `xattr -dr com.apple.quarantine /Applications/MACxus.app`.
-3. Il **backend Xodus** incluso è pronto automaticamente: non servono compilazione o strumenti di sviluppo.
-4. **Impostazioni → Runtime Nexus**: installa il runtime. MACxus sceglie la versione per cui sono state compilate le sue DLL patchate.
-5. **Impostazioni → Motore Wine → Installa motore Highball** (consigliato per giochi D3D12 / Unreal); altrimenti si usa CrossOver.
-6. Accedi, installa un gioco, premi **Play**. Se macOS chiede l'accesso al Portachiavi, scegli **Consenti sempre**.
-
-### Giochi su SSD esterno
-
-Poco spazio sul disco interno? I giochi possono stare su un disco esterno. In **Impostazioni → Dove salvare i giochi** (proposto anche quando installi un gioco) MACxus elenca i tuoi dischi con lo spazio libero:
-
-- **Disco APFS o Mac OS esteso (HFS+)**: premi **Scegli cartella** e scegli una cartella.
-- **Disco exFAT / FAT / NTFS** (la maggior parte degli SSD arriva formattata così): non supporta i link simbolici che servono ai giochi, quindi premi **Crea immagine APFS**, scegli una dimensione in GB e MACxus crea `MACxus.sparsebundle` su quel disco. L'immagine occupa solo lo spazio usato davvero (fino alla dimensione scelta) e il disco continua a funzionare con Windows e altri dispositivi.
-
-MACxus rimonta l'immagine a ogni avvio e controlla lo spazio libero prima di ogni download. Se il disco è scollegato, i suoi giochi mostrano **Disco non collegato** finché non lo ricolleghi. Le bottle Wine e i dati del launcher restano sul disco interno (qualche GB).
-
-Per segnalare un bug attiva **Impostazioni → Registrazione dei giochi** e allega `~/Library/Application Support/MACxus/logs/<id>-latest.log` (rileggilo prima).
-
-### DLSS
-
-Alcuni giochi, soprattutto Unreal Engine, partono da un piccolo eseguibile di avvio che controlla il runtime Microsoft Visual C++ 2015-2022 e si ferma con un avviso di "mancante". Due rimedi, entrambi nel menu contestuale o nelle impostazioni del gioco: **Installa / aggiorna VC++** mette il runtime ufficiale nella bottle Wine del gioco, e **Strumenti di avvio → Eseguibile personalizzato** avvia un altro file dentro la cartella del gioco al posto di quello del manifest (per esempio `Binaries/WinGDK/<Gioco>-WinGDK-Shipping.exe`). L'eseguibile personalizzato deve essere una delle immagini protette del pacchetto; un percorso sbagliato si ferma prima dell'avvio con un messaggio chiaro.
-
-Nelle impostazioni di un gioco, **Strumenti di avvio → Abilita DLSS (CrossOver)** abilita il supporto DLSS di CrossOver per quel gioco. Richiede Apple silicon e un gioco compatibile: macOS Tahoe o successivo con D3DMetal, Sonoma o successivo con DXMT. Seleziona DLSS anche nelle impostazioni grafiche del gioco. L’opzione è disattivata per impostazione predefinita e si applica al prossimo avvio; non modifica gli altri giochi o motori.
-
-### Controller
-
-- **DualSense / DualShock**: apri le impostazioni del gioco e attiva **DualSense compatibility mode**. Il pad viene presentato come controller Xbox (XInput); in questa modalità non ci sono vibrazione avanzata e trigger adattivi.
-- **Halo: Campaign Evolved:** controlli gamepad diretti e indicazioni dei pulsanti confermati con **Steam Controller 2** e **Xbox Elite Series 2 via Bluetooth** su **CrossOver Preview Rosetta 20261015**. Non sono necessarie sostituzioni di GameInput né modalità compatibilità DualSense; il gioco riconosce Steam Controller come Steam Controller. Vibrazione, palette Elite e funzioni avanzate non verificate.
-- **GameInput:** l’implementazione Wine provata restituisce ancora un errore stub, ma un gioco può supportare un altro percorso di input. Verifica la combinazione gioco/controller/motore prima di attivare una soluzione alternativa.
-
-### Cosa cambia rispetto a Xodus Nexus
-
-Tutto ciò che è specifico per macOS è descritto in [docs/DISCOVERIES.md](docs/DISCOVERIES.md): overlay di avvio su RAM disk al posto di `WINE_DLL_FILE_MAP`, bridge loopback verso il servizio account, supporto al motore Highball, la correzione del last-error `%gs:0x68`, le DLL runtime patchate incluse nell'app (`assets/mac-runtime-dlls`, patch in `assets/runtime-patches`), la gestione del DualSense e i profili per gioco.
-
-## Support / Supporto
-
-If this project is useful to you, you can support my work by buying me a coffee and/or starring this repository, which helps other Mac players find it.
-
-Se questo progetto ti è utile, puoi sostenere il mio lavoro offrendomi un caffè e/o mettendo una stella al repository, così altri giocatori Mac lo trovano più facilmente.
-
-<p>
-  <a href="https://ko-fi.com/mauriziolante"><img src=".github/assets/support-kofi.svg" height="44" alt="Buy me a coffee on Ko-fi"></a>
-  <a href="https://www.linkedin.com/in/maurizio-lanterna-1a519323b/"><img src=".github/assets/support-linkedin.svg" height="44" alt="Maurizio on LinkedIn"></a>
-</p>
-
----
-
-## Credits / Ringraziamenti
-
-See / Vedi [docs/DISCOVERIES.md](docs/DISCOVERIES.md#credits--ringraziamenti) and / e [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md). The original Xodus Nexus README / Il README originale di Xodus Nexus: [docs/README-xodus-nexus.md](docs/README-xodus-nexus.md).
-
-MIT License — © Xodus Nexus contributors and MACxus contributors. The bundled Wine DLLs are LGPL-2.1-or-later (see [assets/mac-runtime-dlls/README.md](assets/mac-runtime-dlls/README.md)).
+[MIT](LICENSE) for MACxus and for Slate's scripts here. nexus-backend and its patches are GPL 3.0. XGameRuntime and Wine are LGPL 2.1,
+and nghttp2 is MIT. Their texts are in every download. What the MACxus app uses is listed in
+[docs/THIRD_PARTY.md](docs/THIRD_PARTY.md). Names and game art belong to their owners.

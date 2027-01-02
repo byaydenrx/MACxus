@@ -1,4 +1,4 @@
-From 7000d3b5f410524d8e318122b65f1849e218f83b Mon Sep 17 00:00:00 2001
+From 47fd28075e32460cfc136c1a1336f46137a4e5ad Mon Sep 17 00:00:00 2001
 From: byaydenrx <byaydenrx@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 17:29:56 -0500
 Subject: [PATCH 2/3] Let a launcher keep its sign-in under its own Keychain

@@ -1,21 +1,21 @@
 #!/bin/zsh
 # Builds what Slate needs for Xbox games, from pinned sources, into slate/out:
-#   xodus-cli and xodus-service (nexus-backend 0.2.24 for Apple Silicon), and nine Windows files for the bottle.
+#   xodus-cli and xodus-service (nexus-backend 0.2.25 for Apple Silicon), and nine Windows files for the bottle.
 # Needs: git, rustup's cargo, protobuf, cmake, autoconf, bison, and mingw-w64 (brew install protobuf cmake autoconf bison mingw-w64).
 # WORK=<folder> keeps the sources somewhere else than slate/work.
 set -eu
-here="${0:A:h}"; work="${WORK:-$here/work}"; out="$here/out"; version=0.2.24-mac.6
+here="${0:A:h}"; work="${WORK:-$here/work}"; out="$here/out"; version=0.2.25-mac.7
 export PATH="/opt/homebrew/opt/bison/bin:$PATH"
 mkdir -p "$work"; cd "$work"
 
 fetch() { # name, address, commit
   [[ -d $1 ]] || { git clone -q --filter=blob:none "$2" $1 && git -C $1 checkout -q $3 }
 }
-fetch nexus-backend https://github.com/domsvoboda/nexus-backend.git 3ad012c8fce16fc3941c8942af362b34b87a1de9
+fetch nexus-backend https://github.com/domsvoboda/nexus-backend.git b109fdc9d8990eacd23a4536abade7f5e149ceb5
 fetch nexus-wine https://github.com/domsvoboda/nexus-wine.git cfbbdc6f0de95ddd996d39b1e85d34130dcb633f
-fetch nexus-xgameruntime https://github.com/domsvoboda/nexus-xgameruntime.git 86f834d2fbd6e278c78e36f02cc5a9c040785361
+fetch nexus-xgameruntime https://github.com/domsvoboda/nexus-xgameruntime.git 276b40d7854be4e8d1bdd9a1f017bb4749e148ed
 fetch nghttp2 https://github.com/nghttp2/nghttp2.git 85e300c79fb6dbcfa9c1013215c8710c1c2cd3d2
-[[ $(git -C nexus-backend rev-parse HEAD) == 3ad012c8fce16fc3941c8942af362b34b87a1de9 ]] && git -C nexus-backend am -q "$here"/patches/nexus-backend/*.patch
+[[ $(git -C nexus-backend rev-parse HEAD) == b109fdc9d8990eacd23a4536abade7f5e149ceb5 ]] && git -C nexus-backend am -q "$here"/patches/nexus-backend/*.patch
 git -C nexus-wine diff --quiet && git -C nexus-wine apply "$here/patches/nexus-wine.patch"
 git -C nexus-xgameruntime diff --quiet && git -C nexus-xgameruntime apply "$here/patches/nexus-xgameruntime.patch"
 
@@ -31,7 +31,7 @@ backend() {
 windows() {
   mkdir -p build-xgr build-nghttp2
   toolchain="$work/nexus-xgameruntime/win64-target.cmake"
-  cmake -S nexus-xgameruntime -B build-xgr -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$toolchain" -DCMAKE_C_FLAGS="$map" -DCMAKE_CXX_FLAGS="$map"
+  cmake -S nexus-xgameruntime -B build-xgr -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$toolchain" -DNEXUS_WINE_SOURCE="$work/nexus-wine" -DCMAKE_C_FLAGS="$map" -DCMAKE_CXX_FLAGS="$map"
   cmake -S nghttp2 -B build-nghttp2 -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$toolchain" -DCMAKE_C_FLAGS="$map" \
     -DENABLE_LIB_ONLY=ON -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIBS=OFF
   cmake --build build-xgr -j 4; cmake --build build-nghttp2 -j 4

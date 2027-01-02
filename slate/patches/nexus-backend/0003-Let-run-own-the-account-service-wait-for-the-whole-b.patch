@@ -1,4 +1,4 @@
-From b71ddd53e6a24f80e7af7c4d96cc25500e12be42 Mon Sep 17 00:00:00 2001
+From bc2c07c02d1e7e3bbae869d290046f4e0b40e4bf Mon Sep 17 00:00:00 2001
 From: byaydenrx <byaydenrx@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 17:33:37 -0500
 Subject: [PATCH 3/3] Let run own the account service, wait for the whole
@@ -394,10 +394,10 @@ index 2fda153..67d0dbf 100644
      }
  
 diff --git a/crates/xodus-cli/src/main.rs b/crates/xodus-cli/src/main.rs
-index 16d900f..50c37dc 100644
+index 97aa307..39fd2f2 100644
 --- a/crates/xodus-cli/src/main.rs
 +++ b/crates/xodus-cli/src/main.rs
-@@ -270,6 +270,15 @@ enum SubCommand {
+@@ -274,6 +274,15 @@ enum SubCommand {
              help = "Launch on the stored offline license without contacting Microsoft (the launcher sets this once it finds Microsoft unreachable)"
          )]
          offline: bool,
@@ -413,7 +413,7 @@ index 16d900f..50c37dc 100644
      },
      #[command(about = "Generate or decrypt base64-encoded CLEP challenge data")]
      Clep {
-@@ -629,11 +638,10 @@ async fn run_main() -> ExitCode {
+@@ -635,11 +644,10 @@ async fn run_main() -> ExitCode {
          return commands::library::run_read_only(selection, &captured.profile_root, *json, market.clone(), scope).await;
      }
      if let Some(SubCommand::GameVersion { json, product, installed_version }) = &args.command {
@@ -429,7 +429,7 @@ index 16d900f..50c37dc 100644
      }
  
      // Bound connection setup, not the duration of actual game downloads.
-@@ -768,7 +776,9 @@ async fn run_main() -> ExitCode {
+@@ -774,7 +782,9 @@ async fn run_main() -> ExitCode {
              let scope = commands::library::Scope::new(&product_ids, include_pc_game_pass);
              commands::library::run(&tokens, json, market, scope).await
          }
@@ -440,7 +440,7 @@ index 16d900f..50c37dc 100644
          SubCommand::SavedAccounts { json, use_account, forget, enable } => {
              let changed=if enable {tokens.enable_saved_accounts()} else if let Some(name)=use_account {tokens.activate_saved_account(&name)} else if let Some(name)=forget {tokens.forget_saved_account(&name)} else {Ok(())};
              if let Err(error)=changed {error.report();return ExitCode::FAILURE;}
-@@ -845,7 +855,17 @@ async fn run_main() -> ExitCode {
+@@ -851,7 +861,17 @@ async fn run_main() -> ExitCode {
              market,
              license_cache,
              offline,
@@ -458,7 +458,7 @@ index 16d900f..50c37dc 100644
              commands::run::run(
                  &client,
                  &tokens,
-@@ -858,6 +878,7 @@ async fn run_main() -> ExitCode {
+@@ -864,6 +884,7 @@ async fn run_main() -> ExitCode {
                  license_cache,
                  offline,
                  captured_provider.as_ref(),

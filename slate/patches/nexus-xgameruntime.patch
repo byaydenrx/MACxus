@@ -104,10 +104,10 @@ index dc44cac..6e60d2b 100644
  void Stop() noexcept;
  }
 diff --git a/tests/Nexus/test_user.cpp b/tests/Nexus/test_user.cpp
-index a4cb447..30fa327 100644
+index ef1f223..6318eac 100644
 --- a/tests/Nexus/test_user.cpp
 +++ b/tests/Nexus/test_user.cpp
-@@ -302,6 +302,34 @@ TEST( NexusPresence, UsesGenuineTitleDeviceAndMatchingUserAndSignsOnlyCurrentTit
+@@ -314,6 +314,34 @@ TEST( NexusPresence, UsesGenuineTitleDeviceAndMatchingUserAndSignsOnlyCurrentTit
      }
      EXPECT_EQ( transport.unexpected, 0u );
  }
