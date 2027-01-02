@@ -55,15 +55,9 @@ achievements.
 
 ## How it works
 
-```mermaid
-flowchart LR
-    S[Slate] -->|signs in, downloads, starts| B[xodus-cli]
-    B -->|licenses and downloads| M[Microsoft]
-    B -->|starts with your CrossOver| G[The game]
-    G -->|sign-in, saves, achievements| X[xgameruntime.dll]
-    X --> B
-    X --> M
-```
+1. Slate asks **`xodus-cli`** to sign in, list your games, or download one. It talks to Microsoft.
+2. When you click Play, it gets the game's license and starts it with your CrossOver.
+3. The game asks **`xgameruntime.dll`** for Xbox sign-in, saves, and achievements, as it would on Windows.
 
 - **`xodus-cli`** is a Mac program. It keeps your sign-in in the Keychain, gets licenses, downloads games, and starts them.
 - **`xgameruntime.dll`** and a few other Windows files stand in for the parts of Windows that Xbox games expect. Slate copies them
