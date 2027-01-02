@@ -1,0 +1,6 @@
+- **Game updates:** Nexus can now verify an unchanged encrypted game executable on disk and recover a missing update checkpoint instead of stopping the update. Updates that need many small pieces can download more of them in parallel when the stream limit is set to Auto.
+- **Downloads:** If a transfer fails and saving the last changes also fails, Nexus reports the original error. It also distinguishes problems writing files from transfer errors.
+- **Library:** Nexus can recheck missing games with Microsoft and restore them to your library when your account has access.
+- **Xbox invitations:** Game invites are now recognized alongside other inbox messages. Nexus also checks the selected Party invite before joining and distinguishes expired sessions from other errors.
+- **DLC:** With a compatible launcher and runtime, Nexus can now use up to 128 add-on folders per game instead of 64. Long lists of folders with non-English names are no longer cut short by a byte limit.
+- **Older processors:** The Linux x86_64 backend no longer requires AES-NI. SSSE3 is still required.

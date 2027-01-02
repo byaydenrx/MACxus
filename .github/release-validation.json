@@ -122,6 +122,17 @@
       "approvedBy": "domsvoboda",
       "realGameTest": false,
       "evidence": "Explicit maintainer approval to publish these verified Actions artifacts. The exact Backend 0.2.24 and Launcher 0.6.4 candidates were tested together in an isolated signed-in session with account and library access. The six successful runtime game checks used Backend 0.2.23, not this backend. No game or cloud validation is claimed for 0.2.24."
+    },
+    {
+      "kind": "backend",
+      "repository": "domsvoboda/nexus-backend",
+      "runId": "53223595212",
+      "commit": "2c0db4cb1dd733a2ff92628b9a9c766c2e24f671",
+      "manifestSha256": "7ead0acb7583a849dc70f52789859b469a8707355d814256b953bdb7381efc95",
+      "notesSha256": "d76eb37cec28a96d91bf2c66bc62a7928b4f6f58e2c4417432e35c15566be03f",
+      "approved": true,
+      "approvedBy": "domsvoboda",
+      "evidence": "The maintainer approved release of the original Nexus Backend 0.2.25 candidate. Native CI, artifact and manifest digests, binary and corresponding-source checksums, and executable and license hashes were verified."
     }
   ]
 }
