@@ -1,10 +1,10 @@
 #!/bin/zsh
-# Builds what Marble needs for Xbox games, from pinned sources, into marble/out:
+# Builds what Slate needs for Xbox games, from pinned sources, into slate/out:
 #   xodus-cli and xodus-service (nexus-backend 0.2.24 for Apple Silicon), and nine Windows files for the bottle.
 # Needs: git, rustup's cargo, protobuf, cmake, autoconf, bison, and mingw-w64 (brew install protobuf cmake autoconf bison mingw-w64).
-# WORK=<folder> keeps the sources somewhere else than marble/work.
+# WORK=<folder> keeps the sources somewhere else than slate/work.
 set -eu
-here="${0:A:h}"; work="${WORK:-$here/work}"; out="$here/out"; version=0.2.24-mac.5
+here="${0:A:h}"; work="${WORK:-$here/work}"; out="$here/out"; version=0.2.24-mac.6
 export PATH="/opt/homebrew/opt/bison/bin:$PATH"
 mkdir -p "$work"; cd "$work"
 
@@ -17,6 +17,7 @@ fetch nexus-xgameruntime https://github.com/domsvoboda/nexus-xgameruntime.git 86
 fetch nghttp2 https://github.com/nghttp2/nghttp2.git 85e300c79fb6dbcfa9c1013215c8710c1c2cd3d2
 [[ $(git -C nexus-backend rev-parse HEAD) == 3ad012c8fce16fc3941c8942af362b34b87a1de9 ]] && git -C nexus-backend am -q "$here"/patches/nexus-backend/*.patch
 git -C nexus-wine diff --quiet && git -C nexus-wine apply "$here/patches/nexus-wine.patch"
+git -C nexus-xgameruntime diff --quiet && git -C nexus-xgameruntime apply "$here/patches/nexus-xgameruntime.patch"
 
 # No folder names of the Mac this is built on in what comes out.
 map="-ffile-prefix-map=$work=/src -ffile-prefix-map=$HOME=/home"
@@ -68,5 +69,5 @@ cp nexus-xgameruntime/LICENSE "$out/licenses/nexus-xgameruntime-LGPL-2.1.txt"
 cp nexus-wine/COPYING.LIB "$out/licenses/wine-LGPL-2.1.txt"
 cp nghttp2/COPYING "$out/licenses/nghttp2-MIT.txt"
 if strings -a "$out"/xodus-cli "$out"/*.dll | command grep -F "$HOME"; then print "The files above name a folder of this Mac."; exit 1; fi
-cd "$out"; rm -f "../marble-xbox-$version.zip"; zip -qry "../marble-xbox-$version.zip" .
-shasum -a 256 "../marble-xbox-$version.zip"
+cd "$out"; rm -f "../slate-xbox-$version.zip"; zip -qry "../slate-xbox-$version.zip" .
+shasum -a 256 "../slate-xbox-$version.zip"

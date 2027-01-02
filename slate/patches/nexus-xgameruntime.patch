@@ -1,0 +1,144 @@
+diff --git a/src/System/User/Presence.cpp b/src/System/User/Presence.cpp
+index 4e9bac4..e21c728 100644
+--- a/src/System/User/Presence.cpp
++++ b/src/System/User/Presence.cpp
+@@ -28,19 +28,45 @@ DWORD WINAPI Run( void *context )
+ {
+     std::unique_ptr<Worker> worker( static_cast<Worker *>( context ) );
+     const auto com = CoInitializeEx( nullptr, COINIT_MULTITHREADED );
++    const bool direct = !invites::BridgeAvailable();
++    bool published = false;
++    DWORD said = 0;
+     while ( SUCCEEDED( com ) && generation == worker->generation && xuser_is_current_user( worker->user ) )
+     {
+         std::vector<std::string> fields, reply;
+         // An older launcher must not cause background token requests for a
+         // feature it cannot publish or clean up.
+-        if ( FAILED( invites::GetBridge().Exchange( { "presence-ready" }, reply ) ) ) break;
++        if ( !direct && FAILED( invites::GetBridge().Exchange( { "presence-ready" }, reply ) ) ) break;
+         const auto hr = Prepare( worker->user, worker->title, fields );
+         if ( SUCCEEDED( hr ) && generation == worker->generation && xuser_is_current_user( worker->user ) )
+-            invites::GetBridge().Exchange( fields, reply );
+-        Erase( fields );
++        {
++            if ( !direct ) invites::GetBridge().Exchange( fields, reply );
++            else
++            {
++                DWORD status = 0;
++                const auto sent = Send( worker->user->transport, fields, false, &status );
++                if ( SUCCEEDED( sent ) && status >= 200 && status < 300 ) published = true;
++                // Once for every new answer, never what was sent.
++                const DWORD now = FAILED( sent ) ? static_cast<DWORD>( sent ) : status;
++                if ( now != said ) WARN( "playing now: Xbox answered %lu.\n", now );
++                said = now;
++            }
++        }
++        else if ( direct && FAILED( hr ) && said != static_cast<DWORD>( hr ) )
++        {
++            said = static_cast<DWORD>( hr );
++            WARN( "playing now: not signed, %#lx.\n", said );
++        }
+         // Renew signatures as well as presence. Never hold up XUserAddResult or
+         // a title callback, and stop promptly when runtime shutdown is requested.
+         for ( unsigned i = 0; i < 60 && generation == worker->generation; ++i ) Sleep( 1000 );
++        // The game is closing. Xbox drops it by itself when this doesn't get through.
++        if ( published && generation != worker->generation )
++        {
++            DWORD status = 0;
++            Send( worker->user->transport, fields, true, &status );
++        }
++        Erase( fields );
+     }
+     if ( SUCCEEDED( com ) ) CoUninitialize();
+     const auto module = worker->module;
+@@ -74,10 +100,36 @@ HRESULT Prepare( XUserHandle user, UINT32 title, std::vector<std::string> &field
+     if ( FAILED( result ) ) Erase( fields );
+     return result;
+ }
++HRESULT Send( UserTransport &transport, const std::vector<std::string> &fields, bool remove, DWORD *status ) noexcept
++{
++    if ( !status ) return E_POINTER;
++    *status = 0;
++    if ( fields.size() != 6 || fields[0] != "presence" ) return E_INVALIDARG;
++    HRESULT result = E_FAIL;
++    std::wstring headers;
++    BYTE *response = nullptr;
++    SIZE_T size = 0;
++    try
++    {
++        constexpr char body[] = "{\"state\":\"active\"}";
++        const std::wstring url = L"https://userpresence.xboxlive.com/users/xuid(" + std::wstring( fields[1].begin(), fields[1].end() ) + L")/devices/current/titles/current";
++        const auto &signature = fields[remove ? 5 : 4];
++        headers.reserve( fields[3].size() + 256 );
++        headers = L"Authorization: ";
++        headers.append( fields[3].begin(), fields[3].end() ).append( L"\r\nSignature: " ).append( signature.begin(), signature.end() );
++        headers += L"\r\nx-xbl-contract-version: 3\r\nContent-Type: application/json\r\n";
++        result = transport.HttpRaw( remove ? L"DELETE" : L"POST", url.c_str(), headers.c_str(), remove ? nullptr : body,
++                                    remove ? 0 : sizeof( body ) - 1, status, &response, &size );
++    }
++    catch ( ... ) { result = E_OUTOFMEMORY; }
++    if ( response ) { SecureZeroMemory( response, size ); free( response ); }
++    SecureZeroMemory( headers.data(), headers.size() * sizeof( WCHAR ) );
++    return result;
++}
+ void Start( XUserHandle user ) noexcept
+ {
+     const auto *config = GetGameConfiguration();
+-    if ( !user || !config || !config->titleId || !invites::BridgeAvailable() ) return;
++    if ( !user || !config || !config->titleId ) return;
+     HMODULE module = nullptr;
+     if ( !GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<const WCHAR *>( &Run ), &module ) ) return;
+     auto worker = new ( std::nothrow ) Worker{ user, module, ++generation, config->titleId };
+diff --git a/src/System/User/Presence.h b/src/System/User/Presence.h
+index dc44cac..6e60d2b 100644
+--- a/src/System/User/Presence.h
++++ b/src/System/User/Presence.h
+@@ -7,7 +7,9 @@
+ namespace nexus::presence
+ {
+ // The launcher owns HTTP deadlines and cleanup after the game process exits.
++// Without a launcher that takes it, the game itself sends what Prepare signed.
+ HRESULT Prepare( XUserHandle user, UINT32 title, std::vector<std::string> &fields ) noexcept;
++HRESULT Send( UserTransport &transport, const std::vector<std::string> &fields, bool remove, DWORD *status ) noexcept;
+ void Start( XUserHandle user ) noexcept;
+ void Stop() noexcept;
+ }
+diff --git a/tests/Nexus/test_user.cpp b/tests/Nexus/test_user.cpp
+index a4cb447..30fa327 100644
+--- a/tests/Nexus/test_user.cpp
++++ b/tests/Nexus/test_user.cpp
+@@ -302,6 +302,34 @@ TEST( NexusPresence, UsesGenuineTitleDeviceAndMatchingUserAndSignsOnlyCurrentTit
+     }
+     EXPECT_EQ( transport.unexpected, 0u );
+ }
++TEST( NexusPresence, WithoutALauncherTheGameSendsWhatWasSigned )
++{
++    class Recorder final : public UserTransport
++    {
++    public:
++        std::wstring method, url, headers; std::string body; unsigned calls = 0;
++        HRESULT Backend( UINT16, const char *, UINT16, char **, UINT16 * ) override { return E_UNEXPECTED; }
++        HRESULT Http( const WCHAR *, const WCHAR *, char *, const WCHAR *, const WCHAR **, BYTE **, SIZE_T * ) override { return E_UNEXPECTED; }
++        HRESULT HttpRaw( const WCHAR *m, const WCHAR *u, const WCHAR *h, const void *b, DWORD size, DWORD *status, BYTE **response, SIZE_T *responseSize ) override
++        {
++            ++calls; method = m; url = u; headers = h; body.assign( static_cast<const char *>( b ), size );
++            *status = 201; *response = nullptr; *responseSize = 0;
++            return S_OK;
++        }
++    } recorder;
++    const std::vector<std::string> fields{ "presence", "42", "4660", "XBL3.0 x=hash;token", "signed-post", "signed-delete" };
++    DWORD status = 0;
++    EXPECT_EQ( nexus::presence::Send( recorder, fields, false, &status ), S_OK );
++    EXPECT_EQ( status, 201u ); EXPECT_EQ( recorder.method, L"POST" ); EXPECT_EQ( recorder.body, "{\"state\":\"active\"}" );
++    EXPECT_EQ( recorder.url, L"https://userpresence.xboxlive.com/users/xuid(42)/devices/current/titles/current" );
++    EXPECT_EQ( recorder.headers, L"Authorization: XBL3.0 x=hash;token\r\nSignature: signed-post\r\nx-xbl-contract-version: 3\r\nContent-Type: application/json\r\n" );
++    EXPECT_EQ( nexus::presence::Send( recorder, fields, true, &status ), S_OK );
++    EXPECT_EQ( recorder.method, L"DELETE" ); EXPECT_TRUE( recorder.body.empty() );
++    EXPECT_NE( recorder.headers.find( L"signed-delete" ), std::wstring::npos );
++    EXPECT_EQ( nexus::presence::Send( recorder, { "presence" }, false, &status ), E_INVALIDARG );
++    EXPECT_EQ( recorder.calls, 2u );
++}
++
+ TEST( NexusPresence, MissingTitleTokenNeverFallsBackToOrdinaryUserAuthorization )
+ {
+     Apartment apartment; SyntheticTransport transport; transport.titleToken = false; transport.currentEndpoints = PresenceEndpoints();

@@ -18,11 +18,11 @@ I tuoi giochi PC del Microsoft Store / PC Game Pass, sui Mac Apple Silicon.
 </div>
 
 > [!IMPORTANT]
-> **This fork is made for [Marble](https://github.com/byaydenrx/Marble), and needs it.** It holds the engine behind Marble's Xbox store (Beta): the newest Nexus backend (0.2.24), brought to macOS. It has no window of its own. Marble signs you in, downloads your games, and starts them. See [marble/](marble/README.md).
+> **This fork is made for [Slate](https://github.com/byaydenrx/Slate), and needs it.** It holds the engine behind Slate's Xbox store (Beta): the newest Nexus backend (0.2.24), brought to macOS. It has no window of its own. Slate signs you in, downloads your games, and starts them. See [slate/](slate/README.md).
 >
-> Want an app that works without Marble? Get [the original MACxus](https://github.com/fladnaG86/MACxus). Its app is described below and isn't changed here.
+> Want an app that works without Slate? Get [the original MACxus](https://github.com/fladnaG86/MACxus). Its app is described below and isn't changed here.
 >
-> Questo fork è fatto per [Marble](https://github.com/byaydenrx/Marble) e ne ha bisogno. Per un'app che funziona da sola, usa [MACxus originale](https://github.com/fladnaG86/MACxus).
+> Questo fork è fatto per [Slate](https://github.com/byaydenrx/Slate) e ne ha bisogno. Per un'app che funziona da sola, usa [MACxus originale](https://github.com/fladnaG86/MACxus).
 
 > [!CAUTION]
 > MACxus is an independent, unofficial macOS port of [Xodus Nexus](https://github.com/domsvoboda/xodus-nexus), which is built on [Xodus](https://github.com/xodus-gaming/xodus). It is **not** made by the Xodus or Xodus Nexus developers, and it is not affiliated with Microsoft, Xbox, Apple or CodeWeavers. Report MACxus problems **only** [here](https://github.com/fladnaG86/MACxus/issues).
